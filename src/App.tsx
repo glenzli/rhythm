@@ -1,0 +1,867 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import {
+  AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, Download, Drum, FileAudio, FileMusic,
+  FilePlus2, FolderOpen, Guitar, Headphones, House, Library, ListMusic, Loader2, Metronome, Mic, Minus,
+  Music2, MousePointer2, Pause, Piano, Play, Plus, Redo2, Repeat2, Save, SkipBack, Square, Trash2, Undo2, Volume2, VolumeX,
+} from 'lucide-react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { message as dialogMessage } from '@tauri-apps/plugin-dialog';
+import Staff from './music/Staff';
+import { audition, usePlayback } from './music/playback';
+import { midiFile, musicXml } from './music/export';
+import { importMusicXml } from './music/import';
+import {
+  addPianoHand, barCount, barTicks, blankScore, changeBars, drumNames, durationLabel, eventAt, getTrack, insertPitchAt, instrumentNames,
+  instruments, keys, MAX_TRACKS, meters, moveEvent, newPianoTracks, newTrack, noteLabel, pianoHand, pitchName, PPQ, removeTrack,
+  selectedSlot, slots, staffTracks, trackClef, updateTrack, replacePitchAt, measureRange, rangeLabel, inMeasureRange, clearMeasureRange, transposeMeasureRange,
+  validateScore, withInstrument, writeEvent, type Instrument, type MeasureRange, type NoteEvent, type Score, type Selection, type Track,
+} from './music/score';
+import { initialProject, newCodexSession, readStartupProject, readMaterial, saveFile, validateProject, chooseProjectSavePath, chooseProjectToOpen,
+  openProjectDocument, openRecentProject, readWelcomeState, recoverProjectDraft, forgetRecentProject, encodeProject, projectFileName,
+  type RecentProject, type RecoveryInfo, type Material, type Project, type ProjectWorkspace } from './project/storage';
+import { ProjectPersistence, type SaveStatus } from './project/persistence';
+import CodexDock from './components/CodexDock';
+import WelcomeScreen from './components/WelcomeScreen';
+import { useNativeTitlebar } from './components/nativeTitlebar';
+import { desktop, type ChatTurn, type SourceReference } from './codex/client';
+
+const durationButtons = [
+  { ticks: 1920, label: '全音符' }, { ticks: 960, label: '二分音符' },
+  { ticks: 480, label: '四分音符' }, { ticks: 240, label: '八分音符' },
+  { ticks: 120, label: '十六分音符' },
+];
+const trackIcons = { piano: Piano, guitar: Guitar, drums: Drum };
+const colors = { piano: 'blue', guitar: 'ochre', drums: 'plum' };
+interface History { past: Score[]; score: Score; future: Score[] }
+function initialSelection(score: Score): Selection { return { trackId: score.tracks[0].id, bar: 0, start: 0 }; }
+function defaultPitch(track: Track) {
+  return track.instrument === 'drums' ? 36 : trackClef(track) === 'bass' ? 48 : 60;
+}
+function formatTime(seconds: number) {
+  return Math.floor(seconds / 60).toString().padStart(2, '0') + ':' + Math.floor(seconds % 60).toString().padStart(2, '0');
+}
+function sizeLabel(size: number) { return size >= 1024 * 1024 ? (size / 1024 / 1024).toFixed(1) + ' MB' : Math.ceil(size / 1024) + ' KB'; }
+function message(error: unknown) { return error instanceof Error ? error.message : String(error); }
+function IconButton({ label, children, onClick, disabled = false, active = false }: {
+  label: string; children: ReactNode; onClick: () => void; disabled?: boolean; active?: boolean;
+}) {
+  return <button type="button" className={'icon-button' + (active ? ' active' : '')} aria-label={label}
+    title={label} onClick={onClick} disabled={disabled}>{children}</button>;
+}
+
+
+function NoteGlyph({ ticks }: { ticks: number }) {
+  const hollow = ticks >= 960;
+  return <svg viewBox="0 0 20 24" width="19" height="23" aria-hidden="true">
+    <ellipse cx={ticks === 1920 ? 10 : 7.7} cy="17" rx={ticks === 1920 ? 6 : 4.6} ry="3.1"
+      transform={ticks === 1920 ? undefined : 'rotate(-21 7.7 17)'} fill={hollow ? 'none' : 'currentColor'} stroke="currentColor" strokeWidth={hollow ? 1.7 : .8}/>
+    {ticks !== 1920 && <path d="M11.6 16V3" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round"/>}
+    {ticks <= 240 && <path d="M11.6 3C12 6.9 18 6.7 16 12" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/>}
+    {ticks === 120 && <path d="M11.6 8C12 11.7 18 11.3 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/>}
+  </svg>;
+}
+function RestGlyph() {
+  return <svg width="16" height="20" viewBox="0 0 16 22" aria-hidden="true"><path d="m6 2 5 6-4 4 4 4-4-1-1 3 2 2" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round"/></svg>;
+}
+
+export default function App() {
+  const titlebar = useNativeTitlebar();
+  const [initial] = useState(initialProject);
+  const [history, setHistory] = useState<History>({ past: [], score: initial.score, future: [] });
+  const score = history.score;
+  const [materials, setMaterials] = useState<Material[]>(initial.materials);
+  const [attached, setAttached] = useState<string[]>([]);
+  const [conversation, setConversation] = useState<ChatTurn[]>([]);
+  const [codexSession, setCodexSession] = useState(() => initial.codexSession ?? newCodexSession());
+  const [sourceReferences, setSourceReferences] = useState<SourceReference[]>([]);
+  const [selection, setSelection] = useState<Selection>(initialSelection(initial.score));
+  const [selectionRange, setSelectionRange] = useState<MeasureRange | null>(null);
+  const rangeAnchor = useRef<Selection | null>(null);
+  const [ready, setReady] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [recentProjects, setRecentProjects] = useState<RecentProject[]>([]);
+  const [recovery, setRecovery] = useState<RecoveryInfo | null>(null);
+  const [changingProject, setChangingProject] = useState(false);
+  const projectTransition = useRef(false);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>({ file: null, dirty: false, phase: 'loading' });
+  const [persistence] = useState(() => new ProjectPersistence(setSaveStatus));
+  const saveDialog = useRef(false);
+  const [error, setError] = useState('');
+  const [mode, setMode] = useState<'edit' | 'listen'>('edit');
+  const [noteEntry, setNoteEntry] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [insertDuration, setInsertDuration] = useState(480);
+  const [draggedDuration, setDraggedDuration] = useState<number | null>(null);
+  const [insertPitch, setInsertPitch] = useState(60);
+  const [loop, setLoop] = useState(false);
+  const [metronome, setMetronome] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [projectEpoch, setProjectEpoch] = useState(0);
+  const [menu, setMenu] = useState<'export' | 'track' | null>(null);
+  const [materialPlaying, setMaterialPlaying] = useState<string | null>(null);
+  const audioPreview = useRef<HTMLAudioElement | null>(null);
+  const recordingRef = useRef<MediaRecorder | null>(null);
+  const recordingPending = useRef(false);
+  const projectInput = useRef<HTMLInputElement>(null);
+  const materialInput = useRef<HTMLInputElement>(null);
+  const project = useMemo<Project>(() => ({ version: 1, score, materials, conversation, codexSession, sourceReferences }),
+    [score, materials, conversation, codexSession, sourceReferences]);
+  const track = getTrack(score, selection.trackId);
+  const visibleTracks = staffTracks(score, track);
+  const canAddPianoHand = track.instrument === 'piano' && !track.pianoPair && score.tracks.length < MAX_TRACKS;
+  const bassStaff = trackClef(track) === 'bass';
+  const missingHand = bassStaff ? '右手' : '左手';
+  const canSplitPianoNotes = canAddPianoHand && track.measures.some(events =>
+    events.some(event => event.pitches.some(pitch => bassStaff ? pitch >= 60 : pitch < 60)));
+  const current: Selection = { trackId: track.id, bar: Math.min(selection.bar, barCount(score) - 1), start: selection.start };
+  if (!selectedSlot(score, current)) {
+    const contents = slots(track.measures[current.bar], barTicks(score.meter));
+    current.start = (contents.find(slot => slot.start <= current.start && current.start < slot.start + slot.duration) ?? contents[0]).start;
+  }
+  const range = selectionRange && selectionRange.endBar < barCount(score)
+    && selectionRange.trackIds.every(trackId => score.tracks.some(item => item.id === trackId)) ? selectionRange : null;
+  const rangeHasNotes = range && score.tracks.some(item => item.measures.some((events, bar) => events.length > 0 && inMeasureRange(range, item.id, bar)));
+  const active = selectedSlot(score, current);
+  const note = eventAt(score, current);
+  const capacity = barTicks(score.meter);
+  const totalTicks = barCount(score) * capacity;
+  const playback = usePlayback();
+  const currentPlaybackBar = Math.min(barCount(score) - 1, Math.floor(playback.position / capacity));
+
+  useEffect(() => {
+    let alive = true;
+    readStartupProject().then(({ workspace, recentProjects, recovery, warning }) => {
+      if (!alive) return;
+      setRecentProjects(recentProjects);
+      setRecovery(recovery);
+      if (workspace) loadWorkspace(workspace, true);
+      if (warning) setError(warning);
+      setReady(true);
+    }).catch(failure => {
+      if (!alive) return;
+      setError('读取本地项目失败：' + message(failure));
+      setReady(true);
+    });
+    return () => { alive = false; };
+  }, []);
+  useLayoutEffect(() => { if (ready && editorOpen) persistence.update(project); }, [ready, editorOpen, project, persistence]);
+  useEffect(() => {
+    if (saveStatus.phase === 'error' && saveStatus.detail) setError(saveStatus.detail);
+  }, [saveStatus.phase, saveStatus.detail]);
+  useEffect(() => {
+    if (!desktop) return;
+    const subscription = getCurrentWindow().onCloseRequested(async event => {
+      if (!await persistence.flush()) { event.preventDefault(); setError('当前修改尚未保存，请重试保存后再关闭。'); }
+    });
+    return () => { void subscription.then(dispose => dispose()).catch(() => {}); };
+  }, [persistence]);
+  useEffect(() => {
+    const flushBackground = () => { if (document.visibilityState === 'hidden') void persistence.flush(); };
+    document.addEventListener('visibilitychange', flushBackground);
+    return () => { document.removeEventListener('visibilitychange', flushBackground); persistence.cancelTimer(); };
+  }, [persistence]);
+
+  useEffect(() => () => {
+    audioPreview.current?.pause();
+    const recorder = recordingRef.current;
+    if (recorder) {
+      recorder.onstop = null;
+      recorder.stream.getTracks().forEach(track => track.stop());
+    }
+  }, []);
+
+  function commit(candidate: Score) {
+    try {
+      validateScore(candidate);
+      playback.stop();
+      setHistory(previous => JSON.stringify(previous.score) === JSON.stringify(candidate) ? previous
+        : { past: [...previous.past.slice(-39), previous.score], score: candidate, future: [] });
+      setError('');
+    } catch (failure) { setError(message(failure)); }
+  }
+  function edit(transform: () => Score) {
+    try { commit(transform()); }
+    catch (failure) { setError(message(failure)); }
+  }
+  function undo() {
+    playback.stop();
+    setHistory(previous => previous.past.length ? {
+      past: previous.past.slice(0, -1), score: previous.past[previous.past.length - 1],
+      future: [previous.score, ...previous.future],
+    } : previous);
+  }
+  function redo() {
+    playback.stop();
+    setHistory(previous => previous.future.length ? {
+      past: [...previous.past, previous.score], score: previous.future[0], future: previous.future.slice(1),
+    } : previous);
+  }
+  function selectRange(anchor: Selection, end: Selection) {
+    rangeAnchor.current = anchor;
+    setSelectionRange(measureRange(score, anchor, end));
+    setSelection(end);
+    if (track.id !== end.trackId) setInsertPitch(defaultPitch(getTrack(score, end.trackId)));
+    setNoteEntry(false);
+  }
+  function focusSelection(next: Selection) {
+    rangeAnchor.current = next;
+    setSelectionRange(null);
+    setSelection(next);
+  }
+  function select(next: Selection, extend = false) {
+    if (extend) { selectRange(rangeAnchor.current ?? current, next); return; }
+    focusSelection(next);
+    const event = eventAt(score, next);
+    if (event?.pitches[0] !== undefined) setInsertPitch(event.pitches[0]);
+    else if (track.id !== next.trackId) setInsertPitch(defaultPitch(getTrack(score, next.trackId)));
+  }
+  function selectBar(bar: number, extend = false) {
+    const next = Math.max(0, Math.min(barCount(score) - 1, bar));
+    select({ trackId: track.id, bar: next, start: slots(track.measures[next], capacity)[0].start }, extend);
+    if (!playback.playing) playback.seek(next * capacity);
+  }
+  function sound(pitches: number[], instrument = track.instrument) {
+    if (!playback.playing && !playback.loading) void audition(instrument, pitches).catch(failure => setError(message(failure)));
+  }
+  function editEvent(location: Selection, duration: number, pitches: number[]) {
+    try {
+      const changed = writeEvent(score, location, duration, pitches);
+      commit(changed);
+      focusSelection(location);
+      if (pitches.length) sound(pitches, getTrack(score, location.trackId).instrument);
+    } catch (failure) { setError(message(failure)); }
+  }
+  function moveNote(source: Selection, destination: Selection, pitches: number[]) {
+    try {
+      const changed = moveEvent(score, source, destination, pitches);
+      const moved = eventAt(changed, destination)!;
+      commit(changed);
+      focusSelection(destination);
+      setInsertPitch(moved.pitches[0]);
+      sound(moved.pitches, getTrack(score, destination.trackId).instrument);
+    } catch (failure) { setError(message(failure)); }
+  }
+  function insertOnStaff(location: Selection, duration: number, pitch: number, replace = false) {
+    try {
+      const changed = (replace ? replacePitchAt : insertPitchAt)(score, location, duration, pitch);
+      const entered = eventAt(changed, location)!;
+      commit(changed);
+      focusSelection(location);
+      setInsertPitch(pitch);
+      setInsertDuration(duration);
+      sound(entered.pitches, getTrack(score, location.trackId).instrument);
+    } catch (failure) { setError(message(failure)); }
+  }
+  function chooseDuration(ticks: number) {
+    setInsertDuration(ticks);
+    if (note) editEvent(current, ticks, note.pitches);
+    else if (active?.rest) setNoteEntry(true);
+  }
+  function toggleNoteEntry() {
+    if (!noteEntry) setSelectionRange(null);
+    if (!noteEntry && active) setInsertDuration(active.duration);
+    setNoteEntry(!noteEntry);
+    setError('');
+  }
+  function chooseToolbarDuration(ticks: number) {
+    if (noteEntry || !note || range) {
+      setSelectionRange(null);
+      setInsertDuration(ticks);
+      setNoteEntry(true);
+    } else {
+      chooseDuration(ticks);
+    }
+  }
+  function choosePitch(pitch: number) {
+    if (active?.rest) {
+      insertOnStaff(current, noteEntry ? insertDuration : active.duration, pitch, true);
+      return;
+    }
+    setInsertPitch(pitch);
+    if (note) editEvent(current, note.duration, [pitch, ...note.pitches.slice(1).filter(other => other !== pitch)]);
+  }
+  function transpose(amount: number) {
+    if (range) { edit(() => transposeMeasureRange(score, range, amount)); return; }
+    if (track.instrument === 'drums') return;
+    if (active?.rest) { choosePitch(insertPitch + amount); return; }
+    if (note) editEvent(current, note.duration, note.pitches.map(pitch => pitch + amount));
+  }
+  function addNote() {
+    let destination = current;
+    let available = active;
+    if (note) {
+      for (let bar = current.bar; bar < barCount(score); bar++) {
+        const gap = slots(track.measures[bar], capacity).find(slot => slot.rest && (bar !== current.bar || slot.start > current.start)
+          && slot.start + insertDuration <= (track.measures[bar].find(event => event.start > slot.start)?.start ?? capacity));
+        if (gap) { destination = { trackId: track.id, bar, start: gap.start }; available = gap; break; }
+      }
+      if (!available?.rest) { setError('当前小节之后没有空闲时值，可以添加小节或缩短音符。'); return; }
+    }
+    const pitch = track.instrument === 'drums' ? (Object.hasOwn(drumNames, insertPitch) ? insertPitch : 36) : insertPitch;
+    insertOnStaff(destination, insertDuration, pitch, true);
+  }
+  function removeNote() {
+    if (range) { commit(clearMeasureRange(score, range)); return; }
+    if (note) editEvent(current, note.duration, []);
+  }
+  function toggleRest() {
+    if (range || !active) return;
+    setNoteEntry(false);
+    if (active.rest) insertOnStaff(current, active.duration, displayedPitch, true);
+    else removeNote();
+  }
+  function changeBar(insert: boolean) {
+    try {
+      const index = insert ? current.bar + 1 : current.bar;
+      const next = changeBars(score, index, insert);
+      commit(next);
+      setSelectionRange(null);
+      rangeAnchor.current = null;
+      setSourceReferences(previous => previous.filter(reference => reference.startBar + reference.barCount <= index));
+      setSelection({ trackId: track.id, bar: Math.min(index, barCount(next) - 1), start: 0 });
+    } catch (failure) { setError(message(failure)); }
+  }
+  function addTrack(instrument: Instrument) {
+    const count = instrument === 'piano' ? 2 : 1;
+    if (score.tracks.length + count > MAX_TRACKS) return;
+    const next = instrument === 'piano' ? newPianoTracks(barCount(score)) : [newTrack(instrument, barCount(score))];
+    commit({ ...score, tracks: [...score.tracks, ...next] });
+    setSelection({ trackId: next[0].id, bar: current.bar, start: 0 });
+    setInsertPitch(defaultPitch(next[0]));
+    setMenu(null);
+  }
+  function addOtherPianoHand(splitAtMiddleC = false) {
+    try {
+      const next = addPianoHand(score, track.id, splitAtMiddleC);
+      commit(next);
+      setInsertPitch(eventAt(next, current)?.pitches[0] ?? defaultPitch(getTrack(next, track.id)));
+      setMenu(null);
+    } catch (failure) { setError(message(failure)); }
+  }
+  function deleteTrack() {
+    if (score.tracks.length <= 1) return;
+    try {
+      const otherHand = visibleTracks.find(item => item.id !== track.id);
+      const next = removeTrack(score, track.id);
+      commit(next);
+      setSelection(otherHand ? { trackId: otherHand.id, bar: current.bar, start: 0 } : initialSelection(next));
+      setInsertPitch(defaultPitch(otherHand ?? next.tracks[0]));
+    } catch (failure) { setError(message(failure)); }
+  }
+  function toggleMute(trackId: string) {
+    edit(() => updateTrack(score, trackId, item => ({ ...item, muted: !item.muted })));
+  }
+  function stopMaterial() {
+    audioPreview.current?.pause();
+    audioPreview.current = null;
+    setMaterialPlaying(null);
+  }
+  function playScore() {
+    if (playback.playing || playback.loading) { playback.stop(); return; }
+    stopMaterial();
+    void playback.play(score, loop, metronome);
+  }
+  function playMaterial(material: Material) {
+    if (materialPlaying === material.id) { stopMaterial(); return; }
+    playback.stop();
+    stopMaterial();
+    const preview = new Audio(material.dataUrl);
+    audioPreview.current = preview;
+    preview.onended = () => { if (audioPreview.current === preview) stopMaterial(); };
+    void preview.play().then(() => { if (audioPreview.current === preview) setMaterialPlaying(material.id); })
+      .catch(failure => { if (audioPreview.current === preview) stopMaterial(); setError('音频无法播放：' + message(failure)); });
+  }
+  async function ingest(files: File[]) {
+    try {
+      const imported = await Promise.all(files.map(readMaterial));
+      setMaterials(previous => [...previous, ...imported].slice(0, 20));
+      setAttached(previous => [...previous, ...imported.map(material => material.id)]);
+      setError('');
+    } catch (failure) { setError(message(failure)); }
+  }
+  async function toggleRecord() {
+    const existing = recordingRef.current;
+    if (existing?.state === 'recording') { existing.stop(); return; }
+    if (recordingPending.current) return;
+    recordingPending.current = true;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw new Error('当前环境无法录音，请在桌面应用或受支持的浏览器中打开。');
+      playback.stop();
+      stopMaterial();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let recorder: MediaRecorder;
+      try { recorder = new MediaRecorder(stream); }
+      catch (failure) { stream.getTracks().forEach(track => track.stop()); throw failure; }
+      const chunks: Blob[] = [];
+      recordingRef.current = recorder;
+      recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+      recorder.onstop = () => {
+        stream.getTracks().forEach(track => track.stop());
+        recordingRef.current = null;
+        setRecording(false);
+        const mime = recorder.mimeType.split(';')[0] || 'audio/webm';
+        const ext = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : 'webm';
+        const file = new File(chunks, '录音 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }).replaceAll(':', '-') + '.' + ext, { type: mime });
+        if (file.size) void ingest([file]);
+      };
+      recorder.onerror = () => { stream.getTracks().forEach(track => track.stop()); setRecording(false); setError('录音发生错误'); };
+      recorder.start();
+      setRecording(true);
+      setError('');
+    } catch (failure) { setError('无法启动录音：' + message(failure)); }
+    finally { recordingPending.current = false; }
+  }
+  function toggleAttachment(id: string) {
+    setAttached(previous => previous.includes(id) ? previous.filter(item => item !== id) : [...previous, id]);
+  }
+  function removeMaterial(id: string) {
+    if (materialPlaying === id) stopMaterial();
+    setMaterials(previous => previous.filter(item => item.id !== id));
+    setAttached(previous => previous.filter(item => item !== id));
+    setSourceReferences(previous => previous.filter(reference => reference.materialId !== id));
+  }
+  function loadWorkspace(workspace: ProjectWorkspace, starting = false) {
+    const { project } = workspace;
+    persistence.reset(workspace);
+    if (!starting) { playback.stop(true); stopMaterial(); }
+    setHistory({ past: [], score: project.score, future: [] });
+    setMaterials(project.materials);
+    setConversation(project.conversation ?? []);
+    setCodexSession(project.codexSession ?? newCodexSession());
+    setSourceReferences(project.sourceReferences ?? []);
+    setAttached([]);
+    setSelection(initialSelection(project.score));
+    setSelectionRange(null);
+    rangeAnchor.current = null;
+    setDraggedDuration(null);
+    setInsertPitch(defaultPitch(project.score.tracks[0]));
+    setInsertDuration(480);
+    setNoteEntry(false);
+    setMode('edit');
+    setEditorOpen(true);
+    if (!starting) setProjectEpoch(previous => previous + 1);
+    setError('');
+  }
+  async function saveProject(asNew = false): Promise<boolean> {
+    if (!ready || !editorOpen || saveDialog.current) return false;
+    let ownsDialog = false;
+    try {
+      if (!desktop) return await saveFile(score.title, 'rhythm', 'application/json', encodeProject(project));
+      if (!asNew && persistence.location) {
+        await persistence.flush();
+        if (!persistence.dirty) return true;
+        if (persistence.location) return false;
+      }
+      if (saveDialog.current) return false;
+      saveDialog.current = true;
+      ownsDialog = true;
+      const path = await chooseProjectSavePath(score.title, persistence.location);
+      if (!path || !await persistence.saveTo(path)) return false;
+      await persistence.flush();
+      return !persistence.dirty;
+    } catch (failure) { setError('保存失败：' + message(failure)); return false; }
+    finally { if (ownsDialog) saveDialog.current = false; }
+  }
+  async function loadRecoveredDraft() {
+    const result = await recoverProjectDraft();
+    if (!result.workspace) { setError('没有可恢复的本机草稿'); return; }
+    loadWorkspace(result.workspace);
+    if (result.warning) setError(result.warning);
+  }
+  async function canSwitchProject(targetPath?: string) {
+    if (!ready) return false;
+    if (!editorOpen) {
+      if (!recovery?.dirty || (targetPath && recovery.file?.path === targetPath)) return true;
+      if (!desktop) return window.confirm('有一份尚未保存到文件的草稿。继续切换并放弃这份草稿？');
+      const choice = await dialogMessage('有尚未保存到项目文件的草稿。可以先恢复草稿继续保存，或放弃草稿后切换。', {
+        title: '本机草稿', buttons: { yes: '恢复草稿', no: '放弃草稿', cancel: '取消' }, kind: 'warning',
+      });
+      if (choice === '恢复草稿' || choice === 'Yes') { await loadRecoveredDraft(); return false; }
+      return choice === '放弃草稿' || choice === 'No';
+    }
+    if (recording) { setError('请先停止录音并保存素材。'); return false; }
+    if (!await persistence.flush()) { setError('当前修改尚未保存，请先保存项目。'); return false; }
+    if (!persistence.dirty) return true;
+    if (!desktop) return window.confirm('当前草稿尚未存为项目文件。确定切换到其他项目吗？');
+    const choice = await dialogMessage('当前修改尚未保存到项目文件。切换前是否保存？', {
+      title: '保存乐谱', buttons: { yes: '保存', no: '不保存', cancel: '取消' }, kind: 'warning',
+    });
+    if (choice === '保存' || choice === 'Yes') return saveProject(persistence.location !== null);
+    return choice === '不保存' || choice === 'No';
+  }
+  async function transitionProject(action: () => Promise<void>) {
+    if (!ready || projectTransition.current || saveDialog.current) return;
+    projectTransition.current = true;
+    setChangingProject(true);
+    try { await action(); }
+    catch (failure) { setError('无法操作项目：' + message(failure)); }
+    finally { projectTransition.current = false; setChangingProject(false); }
+  }
+  function newProject() {
+    return transitionProject(async () => {
+      if (await canSwitchProject()) loadWorkspace({ project: validateProject({ version: 1, score: blankScore(), materials: [] }), file: null, dirty: false });
+    });
+  }
+  async function loadProjectPath(path: string) {
+    if (!editorOpen) {
+      const { workspace, warning } = await openRecentProject(path, recovery);
+      if (!await canSwitchProject(workspace.file?.path ?? path)) return;
+      loadWorkspace(workspace);
+      if (warning) setError(warning);
+      return;
+    }
+    const opened = await openProjectDocument(path);
+    const previousRevision = persistence.location?.revision;
+    if (!await canSwitchProject()) return;
+    // If opening the current file flushed a newer revision, keep those edits.
+    if (opened.file && persistence.location?.path === opened.file.path && persistence.location.revision !== previousRevision
+      && persistence.location.revision !== opened.file.revision) return;
+    loadWorkspace(opened);
+  }
+  function chooseOpenProject() {
+    if (!desktop) { if (ready) projectInput.current?.click(); return; }
+    return transitionProject(async () => {
+      const path = await chooseProjectToOpen();
+      if (path) await loadProjectPath(path);
+    });
+  }
+  function openRecent(path: string) { return transitionProject(() => loadProjectPath(path)); }
+  function removeRecent(path: string) {
+    return transitionProject(async () => { setRecentProjects(await forgetRecentProject(path)); });
+  }
+  function returnToWelcome() {
+    return transitionProject(async () => {
+      if (recording) { setError('请先停止录音并保存素材。'); return; }
+      if (!await persistence.flush()) { setError('当前修改尚未保存，请重试。'); return; }
+      playback.stop(true);
+      stopMaterial();
+      setNoteEntry(false);
+      setMenu(null);
+      persistence.suspend();
+      setEditorOpen(false);
+      const welcome = await readWelcomeState();
+      setRecentProjects(welcome.recentProjects);
+      setRecovery(welcome.recovery);
+      if (welcome.warning) setError(welcome.warning);
+    });
+  }
+  async function openProject(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await transitionProject(async () => {
+      const content = await file.text();
+      const opened = /\.(musicxml|xml)$/i.test(file.name)
+        ? validateProject({ version: 1, score: importMusicXml(content), materials: [] })
+        : validateProject(JSON.parse(content));
+      if (await canSwitchProject()) loadWorkspace({ project: opened, file: null, dirty: true });
+    });
+  }
+  async function exportScore(format: 'musicxml' | 'mid') {
+    setMenu(null);
+    try {
+      const contents = format === 'musicxml' ? musicXml(score) : midiFile(score);
+      await saveFile(score.title, format, format === 'musicxml' ? 'application/vnd.recordare.musicxml+xml' : 'audio/midi', contents);
+    } catch (failure) { setError('导出失败：' + message(failure)); }
+  }
+
+  useEffect(() => {
+    function shortcuts(event: KeyboardEvent) {
+      const editing = event.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName);
+      if (event.metaKey || event.ctrlKey) {
+        if (projectTransition.current && ['n', 'o', 's'].includes(event.key.toLowerCase())) { event.preventDefault(); return; }
+        if (event.key.toLowerCase() === 'o') { event.preventDefault(); void chooseOpenProject(); return; }
+        if (event.key.toLowerCase() === 'n') { event.preventDefault(); void newProject(); return; }
+      }
+      if (!editorOpen) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void saveProject(event.shiftKey); return; }
+      if (event.key === 'Escape' && noteEntry) { event.preventDefault(); setNoteEntry(false); return; }
+      if (event.key === 'Escape' && range) { event.preventDefault(); setSelectionRange(null); rangeAnchor.current = current; return; }
+      if (editing) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
+      else if (mode === 'edit' && event.key.toLowerCase() === 'v' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault(); setNoteEntry(false);
+      }
+      else if (mode === 'edit' && event.key.toLowerCase() === 'n' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+        event.preventDefault(); toggleNoteEntry();
+      }
+      else if (mode === 'edit' && !range && event.key.toLowerCase() === 'r' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+        event.preventDefault(); toggleRest();
+      }
+      else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); transpose(event.key === 'ArrowUp' ? 1 : -1); }
+      else if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); removeNote(); }
+      else if (event.code === 'Space' && !(event.target instanceof Element && event.target.closest('button, [role="button"]'))) { event.preventDefault(); playScore(); }
+    }
+    window.addEventListener('keydown', shortcuts);
+    return () => window.removeEventListener('keydown', shortcuts);
+  });
+
+  const TrackIcon = trackIcons[track.instrument];
+  const saveLabel = saveStatus.phase === 'loading' ? '正在读取项目' : saveStatus.phase === 'pending'
+    ? '等待自动保存' : saveStatus.phase === 'saving' ? '正在保存…' : saveStatus.phase === 'saved' ? '项目已保存'
+      : saveStatus.phase === 'draft' ? '本机草稿已保存' : !saveStatus.dirty && saveStatus.file ? '项目已保存 · 草稿异常'
+        : saveStatus.recoverySaved ? '草稿已保存 · 文件待保存' : '保存失败';
+  const availablePitches = track.instrument === 'drums' ? Object.keys(drumNames).map(Number)
+    : Array.from({ length: track.instrument === 'guitar' ? 44 : 88 }, (_, index) => index + (track.instrument === 'guitar' ? 40 : 21)).reverse();
+  const displayedPitch = note?.pitches[0] ?? (availablePitches.includes(insertPitch) ? insertPitch : availablePitches[0]);
+  const selectedDuration = active?.duration ?? insertDuration;
+  const toolbarDuration = noteEntry ? insertDuration : selectedDuration;
+  const restToggleLabel = active?.rest ? '转为音符' : '转为休止符';
+  const restToggleIcon = active?.rest ? <Music2 size={17}/> : <RestGlyph/>;
+  const selectionPanel = <div className="detail-panel">
+    <div className="detail-heading"><TrackIcon size={18}/><h3>{range ? rangeLabel(score, range) : `${track.name} · 第 ${current.bar + 1} 小节`}</h3></div>
+    {range ? <>
+      <div className="panel-buttons">
+        <button className="secondary-button" disabled={!rangeHasNotes} onClick={removeNote}><Trash2 size={14}/> 清空选区</button>
+        <button className="secondary-button" onClick={() => select(current)}>取消选区</button>
+      </div>
+    </> : <><div className="field-grid">
+      <label>位置<input readOnly value={1 + current.start / PPQ + ' 拍'}/></label>
+      <label>时值<select value={noteEntry && active?.rest ? insertDuration : selectedDuration} onChange={event => chooseDuration(Number(event.target.value))}>
+        {[1920, 1440, 960, 720, 480, 360, 240, 120].map(ticks => <option key={ticks} value={ticks}>{durationLabel(ticks)}</option>)}</select></label>
+      <label>音高<select value={displayedPitch} onChange={event => choosePitch(Number(event.target.value))}>{availablePitches.map(pitch =>
+        <option key={pitch} value={pitch}>{track.instrument === 'drums' ? drumNames[pitch] : pitchName(pitch)}</option>)}</select></label>
+      <label>音符<input readOnly value={active ? noteLabel(track, active.pitches) : '休止符'}/></label>
+    </div>
+    <div className="panel-buttons">
+      <button className="secondary-button" disabled={!active} onClick={toggleRest} title={restToggleLabel + ' (R)'} aria-keyshortcuts="R">{restToggleIcon} {restToggleLabel}</button>
+      {note && <><button className="secondary-button" onClick={addNote}><Plus size={15}/> 添加到空拍</button>
+        <button className="secondary-button" onClick={() => sound(note.pitches)}><Play size={14}/> 试听</button></>}
+    </div></>}
+    <div className="panel-divider"/>
+    <div className="detail-heading"><h3>音轨属性</h3></div>
+    <label className="field-label">名称<input key={track.id} value={track.name} onChange={event => {
+      if (event.target.value.trim()) edit(() => updateTrack(score, track.id, current => ({ ...current, name: event.target.value })));
+    }}/></label>
+    <label className="field-label">乐器<select value={track.instrument} onChange={event => edit(() => withInstrument(score, track.id, event.target.value as Instrument))}>
+      {instruments.map(instrument => <option key={instrument} value={instrument}>{instrumentNames[instrument]}</option>)}</select></label>
+    {track.instrument === 'piano' && <label className="field-label">谱号<select value={trackClef(track)} disabled={!!track.pianoPair}
+      onChange={event => {
+        const clef = event.target.value as 'treble' | 'bass';
+        edit(() => updateTrack(score, track.id, item => ({ ...item, clef })));
+      }}><option value="treble">高音谱号</option><option value="bass">低音谱号</option></select></label>}
+    {canSplitPianoNotes && <button className="secondary-button" title="C4 以下的音符分配至左手，C4 及以上分配至右手"
+      onClick={() => addOtherPianoHand(true)}><Piano size={14}/> 按中央 C 拆分双手</button>}
+    {canAddPianoHand && <button className="secondary-button" onClick={() => addOtherPianoHand()}><Plus size={14}/> 添加{missingHand}谱表</button>}
+    <button className="secondary-button danger" disabled={score.tracks.length === 1} onClick={deleteTrack}><Trash2 size={14}/> 删除音轨</button>
+  </div>;
+  const scorePanel = <div className="detail-panel">
+    <div className="detail-heading"><FileMusic size={18}/><h3>乐谱属性</h3></div>
+    <label className="field-label">曲名<input value={score.title} onChange={event => event.target.value.trim() && commit({ ...score, title: event.target.value })}/></label>
+    <label className="field-label">作曲<input value={score.composer} onChange={event => commit({ ...score, composer: event.target.value })} placeholder="作者"/></label>
+    <div className="field-grid">
+      <label>调号<select value={score.key} onChange={event => commit({ ...score, key: event.target.value as Score['key'] })}>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
+      <label>拍号<select value={score.meter} onChange={event => commit({ ...score, meter: event.target.value as Score['meter'] })}>{meters.map(meter => <option key={meter}>{meter}</option>)}</select></label>
+      <label>速度<input key={score.bpm} type="number" min="30" max="300" defaultValue={score.bpm} onBlur={event => commit({ ...score, bpm: Number(event.target.value) })}/></label>
+      <label>小节数<input readOnly value={barCount(score)}/></label>
+    </div>
+    <div className="panel-buttons"><button className="secondary-button" onClick={() => void exportScore('musicxml')}><Download size={14}/> MusicXML</button>
+      <button className="secondary-button" onClick={() => void exportScore('mid')}><Download size={14}/> MIDI</button></div>
+  </div>;
+
+  const materialPanel = <div className="detail-panel">
+    <div className="detail-heading"><FileAudio size={18}/><h3>创作素材</h3></div>
+    <div className="panel-buttons"><button className="secondary-button" onClick={() => materialInput.current?.click()}><Plus size={15}/> 导入音频</button>
+      <button className={'secondary-button ' + (recording ? 'recording' : '')} onClick={() => void toggleRecord()}>{recording ? <Square size={14}/> : <Mic size={15}/>} {recording ? '停止录音' : '录音'}</button></div>
+    {materials.length ? <div className="materials-list">{materials.map(material => <div className="material-detail" key={material.id}>
+      <FileAudio size={18}/><div><strong>{material.name}</strong><small>{sizeLabel(material.size)}</small></div>
+      <IconButton label={materialPlaying === material.id ? '暂停音频' : '播放音频'} onClick={() => playMaterial(material)}>{materialPlaying === material.id ? <Pause size={15}/> : <Play size={15}/>}</IconButton>
+      <IconButton label={attached.includes(material.id) ? '移除会话附件' : '附加到会话'} active={attached.includes(material.id)} onClick={() => toggleAttachment(material.id)}>{attached.includes(material.id) ? <Check size={15}/> : <Plus size={15}/>}</IconButton>
+      <IconButton label={'删除 ' + material.name} onClick={() => removeMaterial(material.id)}><Trash2 size={14}/></IconButton>
+    </div>)}</div> : <p className="muted">录制或导入一段旋律 Demo。</p>}
+  </div>;
+
+  const projectPicker = <input hidden type="file" accept=".rhythm,.json,.musicxml,.xml" ref={projectInput} onChange={event => void openProject(event)}/>;
+  if (!editorOpen) return <div className="app-shell">
+    {projectPicker}
+    <WelcomeScreen recentProjects={recentProjects} recovery={recovery} ready={ready} busy={changingProject}
+      integratedTitlebar={titlebar.integrated} onNew={() => void newProject()} onOpen={() => void chooseOpenProject()}
+      onOpenRecent={path => void openRecent(path)} onRemoveRecent={path => void removeRecent(path)}
+      onRecover={() => void transitionProject(loadRecoveredDraft)}/>
+    {error && <div className="toast" role="alert" onClick={() => setError('')}>{error}<button onClick={() => setError('')} aria-label="关闭提示">×</button></div>}
+  </div>;
+
+  return <div className="app-shell">
+    {projectPicker}
+    <input hidden type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aiff,.caf" ref={materialInput} multiple
+      onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void ingest(files); }}/>
+    <header className={'app-header' + (titlebar.integrated ? ' integrated-titlebar' : '')}
+      style={titlebar.style} data-tauri-drag-region={titlebar.integrated ? 'deep' : undefined}>
+      <div className="document-heading"><img src="/icon.png" width={26} height={26} alt="Rhythm"/>
+        <span className="document-title">{score.title}</span><span className="document-filename" title={saveStatus.file?.path ?? '尚未保存为项目文件'}>
+          {saveStatus.file ? projectFileName(saveStatus.file.path) : '未存为文件'}{saveStatus.file && saveStatus.dirty ? ' •' : ''}</span>
+      </div>
+      <div className="mode-switch" aria-label="工作区" data-tauri-drag-region="false">
+        <button aria-pressed={mode === 'edit'} className={mode === 'edit' ? 'active' : ''} onClick={() => setMode('edit')}>乐谱编辑</button>
+        <button aria-pressed={mode === 'listen'} className={mode === 'listen' ? 'active' : ''} onClick={() => {
+          setMode('listen'); setNoteEntry(false);
+        }}>合成试听</button>
+      </div>
+      <div className="header-actions" data-tauri-drag-region="false">
+        <IconButton label="撤销" disabled={!history.past.length} onClick={undo}><Undo2 size={18}/></IconButton>
+        <IconButton label="重做" disabled={!history.future.length} onClick={redo}><Redo2 size={18}/></IconButton>
+        <span className="separator"/>
+        <IconButton label="最近项目" disabled={!ready || changingProject} onClick={() => void returnToWelcome()}><House size={17}/></IconButton>
+        <IconButton label="新建乐谱" disabled={!ready || changingProject} onClick={() => void newProject()}><FilePlus2 size={18}/></IconButton>
+        <IconButton label="保存项目" disabled={!ready || changingProject} onClick={() => void saveProject()}><Save size={18}/></IconButton>
+        <IconButton label="打开项目" disabled={!ready || changingProject} onClick={() => void chooseOpenProject()}><FolderOpen size={19}/></IconButton>
+        <span className="separator"/>
+        <div className="menu-anchor"><button className="text-button" aria-expanded={menu === 'export'} onClick={() => setMenu(menu === 'export' ? null : 'export')}><Download size={17}/> 导出 <ChevronDown size={13}/></button>
+          {menu === 'export' && <div className="popup-menu right"><button onClick={() => void exportScore('musicxml')}>MusicXML 乐谱</button><button onClick={() => void exportScore('mid')}>MIDI 文件</button><button onClick={() => { setMenu(null); void saveProject(true); }}>另存为 Rhythm 项目</button></div>}
+        </div>
+      </div>
+    </header>
+    <div className={'workspace' + (leftOpen ? '' : ' left-collapsed') + (rightOpen ? '' : ' right-collapsed')} onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+      onDrop={event => { event.preventDefault(); if (event.dataTransfer.files.length) void ingest(Array.from(event.dataTransfer.files)); }}>
+      <aside className="left-sidebar" aria-label="项目结构">
+        <div className="sidebar-heading"><ListMusic size={19}/><h2>音轨</h2>
+          <div className="menu-anchor"><IconButton label="添加音轨" onClick={() => setMenu(menu === 'track' ? null : 'track')}><Plus size={19}/></IconButton>
+            {menu === 'track' && <div className="popup-menu">{canSplitPianoNotes &&
+              <button onClick={() => addOtherPianoHand(true)}><Piano size={16}/> 按中央 C 拆分双手</button>}{canAddPianoHand &&
+              <button onClick={() => addOtherPianoHand()}><Plus size={16}/> 为当前钢琴添加{missingHand}</button>}{instruments.map(instrument => {
+              const Icon = trackIcons[instrument];
+              return <button key={instrument} disabled={score.tracks.length + (instrument === 'piano' ? 2 : 1) > MAX_TRACKS}
+                onClick={() => addTrack(instrument)}><Icon size={16}/>{instrumentNames[instrument]}{instrument === 'piano' ? '（双手）' : ''}</button>;
+            })}</div>}
+          </div>
+        </div>
+        <div className="track-list">
+          {score.tracks.map((item, index) => {
+            const Icon = trackIcons[item.instrument];
+            return <div key={item.id} className={'track-row ' + (item.id === track.id ? 'selected' : '')}>
+              <button className="track-select" onClick={() => {
+                select({ trackId: item.id, bar: current.bar, start: 0 });
+              }} aria-label={'选择音轨 ' + item.name}>
+                <span className={'track-icon ' + colors[item.instrument]}><Icon size={20}/></span>
+                <span className="track-text"><strong>{item.name}</strong><small>{instrumentNames[item.instrument]}{pianoHand(item) ? ' · ' + pianoHand(item) : ''}</small></span>
+              </button>
+              <IconButton label={(item.muted ? '取消静音 ' : '静音 ') + item.name} active={item.muted} onClick={() => toggleMute(item.id)}>
+                {item.muted ? <VolumeX size={15}/> : <Volume2 size={15}/>}
+              </IconButton>
+              <div className="track-mini" aria-hidden="true">{item.measures.map((bar, barIndex) => <span key={barIndex} className={bar.length ? 'has-notes' : ''} style={{ opacity: bar.length ? .45 + Math.min(.55, bar.length * .1) : 1 }}/>)}</div>
+              <span className="track-index">{index + 1}</span>
+            </div>;
+          })}
+        </div>
+        <section className="sidebar-section">
+          <div className="section-heading"><h3>小节</h3><span>{barCount(score)}</span>
+            <div className="section-actions"><IconButton label="添加小节" onClick={() => changeBar(true)}><Plus size={16}/></IconButton>
+            <IconButton label="删除小节" disabled={barCount(score) <= 1} onClick={() => changeBar(false)}><Minus size={16}/></IconButton></div></div>
+          <div className="bar-grid">{track.measures.map((events, bar) => <button key={bar} aria-label={'第 ' + (bar + 1) + ' 小节'}
+            className={(current.bar === bar || (range && inMeasureRange(range, track.id, bar)) ? 'selected ' : '') + (playback.playing && currentPlaybackBar === bar ? 'playing' : '')}
+            onClick={event => selectBar(bar, event.shiftKey)}><span>{bar + 1}</span><div className="mini-staff">
+              {events.slice(0, 6).map((event, index) => <i key={index} style={{ left: (event.start / capacity * 84 + 5) + '%', top: (track.instrument === 'drums' ? 48 : Math.max(15, Math.min(78, 70 - (event.pitches[0] - 60) * 3))) + '%' }}/>)}
+            </div></button>)}</div>
+        </section>
+        <section className="sidebar-section source-section">
+          <div className="section-heading"><h3>素材</h3><span>{materials.length}</span>
+            <div className="section-actions"><IconButton label="导入音频" onClick={() => materialInput.current?.click()}><Plus size={17}/></IconButton></div></div>
+          {materials.length ? <div className="sidebar-materials">{materials.map(material => <div key={material.id}>
+            <button className="material-row" onClick={() => playMaterial(material)}><span className="file-icon"><FileAudio size={17}/></span><span><strong>{material.name}</strong><small>{sizeLabel(material.size)}</small></span>{materialPlaying === material.id ? <Pause size={14}/> : <Play size={14}/>}</button>
+            <IconButton label={'附加 ' + material.name} active={attached.includes(material.id)} onClick={() => toggleAttachment(material.id)}>{attached.includes(material.id) ? <Check size={14}/> : <Plus size={14}/>}</IconButton>
+          </div>)}</div> : <div className="empty-materials"><AudioLines size={22}/><span>录音或导入 Demo</span></div>}
+          <button className={'record-button ' + (recording ? 'recording' : '')} onClick={() => void toggleRecord()}>{recording ? <Square size={15} fill="currentColor"/> : <Mic size={16}/>} {recording ? '停止录音' : '开始录音'}</button>
+        </section>
+      </aside>
+      <main className="main-editor">
+        <div className="transport-toolbar">
+          <div className="transport-controls">
+            <IconButton label="返回开头" onClick={() => { playback.stop(true); selectBar(0); }}><SkipBack size={17}/></IconButton>
+            <button className="play-button" aria-label={playback.loading ? '取消加载' : playback.playing ? '暂停乐谱' : '播放乐谱'} onClick={playScore}>
+              {playback.loading ? <Loader2 size={17} className="spin"/> : playback.playing ? <Pause size={17} fill="currentColor"/> : <Play size={17} fill="currentColor"/>}
+            </button>
+            <IconButton label="停止播放" onClick={() => playback.stop(true)}><Square size={15}/></IconButton>
+            <IconButton label="循环播放" active={loop} onClick={() => { playback.stop(); setLoop(value => !value); }}><Repeat2 size={19}/></IconButton>
+            <IconButton label="节拍器" active={metronome} onClick={() => { playback.stop(); setMetronome(value => !value); }}><Metronome size={18}/></IconButton>
+          </div>
+          <span className="separator"/>
+          <label className="tempo-control">♩ <input aria-label="播放速度 BPM" key={score.bpm} defaultValue={score.bpm} type="number" min="30" max="300"
+            onBlur={event => commit({ ...score, bpm: Number(event.target.value) })} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}/><span>BPM</span></label>
+          <div className="transport-time"><span>{formatTime(playback.position / PPQ * 60 / score.bpm)}</span><span className="muted"> / {formatTime(totalTicks / PPQ * 60 / score.bpm)}</span></div>
+        </div>
+        {mode === 'edit' ? <div className="notation-toolbar" aria-label="乐谱编辑工具">
+          <button type="button" className={'icon-button' + (!noteEntry ? ' active' : '')} aria-label="鼠标选择" aria-pressed={!noteEntry}
+            title="鼠标选择 (V / Esc)" onClick={() => { setNoteEntry(false); setDraggedDuration(null); }}><MousePointer2 size={17}/></button>
+          <button className="text-button compact note-entry-button" aria-pressed={noteEntry} aria-label="音符输入"
+            onClick={toggleNoteEntry} title={noteEntry ? '退出音符输入 (Esc)' : '音符输入 (N)'}>
+            <Plus size={16}/><span>输入音符</span>
+          </button>
+          <span className="separator"/>
+          <div className="duration-buttons">{durationButtons.map(({ ticks, label }) => <button type="button" key={ticks}
+            className={toolbarDuration === ticks || toolbarDuration === ticks * 1.5 ? 'active' : ''} title={`${label}，可拖入谱面`} aria-label={label}
+            draggable onDragStart={event => {
+              const duration = toolbarDuration === ticks * 1.5 ? toolbarDuration : ticks;
+              event.dataTransfer.effectAllowed = 'copy';
+              event.dataTransfer.setData('application/x-rhythm-note-duration', String(duration));
+              setDraggedDuration(duration);
+            }} onDragEnd={() => setDraggedDuration(null)}
+            onClick={() => chooseToolbarDuration(ticks)}><NoteGlyph ticks={ticks}/></button>)}
+            <button className={[1440, 720, 360].includes(toolbarDuration) ? 'active dot-button' : 'dot-button'} aria-label="附点" title="附点" onClick={() => {
+              const dot = [1440, 720, 360].includes(toolbarDuration);
+              const ticks = dot ? toolbarDuration / 1.5 : toolbarDuration * 1.5;
+              if ([1440, 720, 360, 960, 480, 240].includes(ticks)) chooseToolbarDuration(ticks);
+            }}>·</button>
+          </div>
+          <span className="separator"/>
+          {range ? <button className="text-button compact" disabled={!rangeHasNotes} onClick={removeNote} title="清空选区音符"><RestGlyph/><span>休止</span></button>
+            : <button className="text-button compact" disabled={!active} onClick={toggleRest} aria-keyshortcuts="R" title={restToggleLabel + ' (R)'}>
+              {restToggleIcon}<span>{restToggleLabel}</span></button>}
+          <span className="separator"/>
+          <IconButton label="降低半音" disabled={track.instrument === 'drums'} onClick={() => transpose(-1)}><Minus size={17}/></IconButton>
+          <select className="pitch-select" aria-label="选中音高" value={displayedPitch} onChange={event => choosePitch(Number(event.target.value))}>
+            {availablePitches.map(pitch => <option key={pitch} value={pitch}>{track.instrument === 'drums' ? drumNames[pitch] : pitchName(pitch)}</option>)}</select>
+          <IconButton label="升高半音" disabled={track.instrument === 'drums'} onClick={() => transpose(1)}><Plus size={17}/></IconButton>
+          <span className="separator"/>
+          <IconButton label={range ? '清空选区音符' : '删除选中音符'} disabled={range ? !rangeHasNotes : !note} onClick={removeNote}><Trash2 size={16}/></IconButton>
+          <div className="notation-right">
+            <select aria-label="调号" value={score.key} onChange={event => commit({ ...score, key: event.target.value as Score['key'] })}>{keys.map(key => <option key={key}>{key}</option>)}</select>
+            <select aria-label="拍号" value={score.meter} onChange={event => commit({ ...score, meter: event.target.value as Score['meter'] })}>{meters.map(meter => <option key={meter}>{meter}</option>)}</select>
+          </div>
+        </div> : <div className="notation-toolbar listen-toolbar"><Headphones size={17}/><span>合成试听</span>
+          <span className="separator"/>{score.tracks.map(item => <button key={item.id} className={item.muted ? 'mixer-muted' : 'mixer-on'} onClick={() => toggleMute(item.id)}>{item.muted ? <VolumeX size={15}/> : <Volume2 size={15}/>} {item.name}</button>)}</div>}
+        <button className="pane-toggle left" onClick={() => setLeftOpen(value => !value)} title={leftOpen ? '收起音轨栏' : '展开音轨栏'} aria-label={leftOpen ? '收起音轨栏' : '展开音轨栏'}>{leftOpen ? <ChevronLeft size={16}/> : <ChevronRight size={16}/>}</button>
+        <button className="pane-toggle right" onClick={() => setRightOpen(value => !value)} title={rightOpen ? '收起会话栏' : '展开会话栏'} aria-label={rightOpen ? '收起会话栏' : '展开会话栏'}>{rightOpen ? <ChevronRight size={16}/> : <ChevronLeft size={16}/>}</button>
+        <div className="score-scroll">
+          <div className="paper-wrap" style={{ width: zoom + '%' }}>
+            <section className="score-paper" aria-label="五线谱">
+              <div className="score-title-area">
+                <input className="score-title" aria-label="曲名" value={score.title} onChange={event => event.target.value.trim() && commit({ ...score, title: event.target.value })}/>
+                <div className="score-attribution"><span>♩ = {score.bpm}</span><input aria-label="作曲者" placeholder="作曲" value={score.composer} onChange={event => commit({ ...score, composer: event.target.value })}/></div>
+              </div>
+              <div className="score-part"><TrackIcon size={16}/> {track.pianoPair ? '钢琴' : track.name} <span>{track.pianoPair ? '右手 · 左手' : instrumentNames[track.instrument]}</span>
+                {canSplitPianoNotes ? <button className="secondary-button" title="C4 以下的音符分配至左手，C4 及以上分配至右手"
+                  onClick={() => addOtherPianoHand(true)}><Piano size={13}/> 拆分为双手谱表</button>
+                  : canAddPianoHand && <button className="secondary-button" onClick={() => addOtherPianoHand()}><Plus size={13}/> 添加{missingHand}谱表</button>}
+              </div>
+              <Staff score={score} tracks={visibleTracks} selection={current} range={range} soundingTick={playback.playing ? playback.position : null}
+                editable={mode === 'edit'} entryDuration={mode === 'edit' && noteEntry ? insertDuration : null}
+                draggedDuration={draggedDuration} onSelect={select} onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
+                barsPerSystem={track.measures.some((_, bar) => new Set(visibleTracks.flatMap(item => slots(item.measures[bar], capacity).map(slot => slot.start))).size > 8) ? 2 : 4}/>
+            </section>
+          </div>
+        </div>
+        <div className="score-status"><div className="selected-label"><span className="selection-indicator"/>
+          {range ? <>{rangeLabel(score, range)} <span className="muted">· {range.endBar - range.startBar + 1} 小节 · Esc 取消</span></> : noteEntry
+            ? <>音符输入 <span className="muted">· {durationLabel(insertDuration)} · 点击谱面 · Esc 退出</span></>
+            : <>{track.name} · 第 {current.bar + 1} 小节 <span className="muted">· {active ? noteLabel(track, active.pitches) : '休止符'} · R {restToggleLabel} · Shift 点击选段</span></>}
+          </div>
+          <div className="score-pagination"><IconButton label="上一小节" disabled={current.bar === 0} onClick={() => selectBar(current.bar - 1)}><ChevronLeft size={17}/></IconButton>
+            <span>{current.bar + 1} / {barCount(score)}</span><IconButton label="下一小节" disabled={current.bar === barCount(score) - 1} onClick={() => selectBar(current.bar + 1)}><ChevronRight size={17}/></IconButton></div>
+        </div>
+        <input className="playback-seek" type="range" aria-label="播放进度" min="0" max={totalTicks} step={1} value={Math.min(totalTicks, playback.position)}
+          onChange={event => { playback.stop(); playback.seek(Number(event.target.value)); }}/>
+      </main>
+      <CodexDock key={projectEpoch} score={score} selection={current} range={range} materials={materials} attached={attached} turns={conversation} setTurns={setConversation}
+        session={codexSession} setSession={setCodexSession} sourceReferences={sourceReferences} setSourceReferences={setSourceReferences}
+        onAttach={() => materialInput.current?.click()} onToggleAttachment={toggleAttachment} onRecord={() => void toggleRecord()} recording={recording}
+        onApply={commit} selectionPanel={selectionPanel} scorePanel={scorePanel} materialsPanel={materialPanel}/>
+    </div>
+    {(error || playback.error) && <div className="toast" role="alert" onClick={() => setError('')}>{error || playback.error}<button onClick={() => setError('')} aria-label="关闭提示">×</button></div>}
+    <footer className="app-footer"><span><Library size={14}/> {score.tracks.length} 音轨 · {barCount(score)} 小节</span><span>{score.key} · {score.meter}</span>
+      <span className="footer-separator"/><span><Minus size={13}/><input type="range" min="80" max="140" value={zoom}
+        aria-label="缩放比例" onChange={event => setZoom(Number(event.target.value))}/><Plus size={13}/></span><span>{zoom}%</span>
+      <button onClick={() => setZoom(100)}>适应</button><span className="footer-spacer"/><span className="save-status" role="status" title={saveStatus.detail ?? saveStatus.file?.path}><span className={'saved-dot ' + saveStatus.phase}/>{saveLabel}</span><strong>RHYTHM v0.1.0</strong></footer>
+  </div>;
+}

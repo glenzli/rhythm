@@ -1,0 +1,383 @@
+{
+  "version": 1,
+  "samples": [
+    {
+      "instrument": "piano",
+      "midi": 21,
+      "file": "piano-21.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_A0_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_A0_01.ogg",
+      "blobSha1": "6a29c0d85399267c673a0b2aab40a266903c8dea",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 24,
+      "file": "piano-24.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C1_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C1_01.ogg",
+      "blobSha1": "d4a1c37d815d616a3818d0489a3460f5a37c564c",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 28,
+      "file": "piano-28.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E1_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E1_01.ogg",
+      "blobSha1": "e61419fa04f836cc53ab2564f90b393f51a340b3",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 32,
+      "file": "piano-32.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs1_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs1_01.ogg",
+      "blobSha1": "3f41b9dab9303b8fa1fd72b3de7f1e2d6e818ea7",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 36,
+      "file": "piano-36.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C2_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C2_01.ogg",
+      "blobSha1": "0aa29682a475ee9788d95f9e305b5120b5e7ff40",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 40,
+      "file": "piano-40.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E2_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E2_01.ogg",
+      "blobSha1": "0e80b312686669ca37fac73ac5008a76ceaeac56",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 44,
+      "file": "piano-44.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs2_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs2_01.ogg",
+      "blobSha1": "48644a2224dbd1dff63cacd03d50d491ee347bb4",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 48,
+      "file": "piano-48.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C3_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C3_01.ogg",
+      "blobSha1": "242a3e501839bf0e95f9bc3d896a8639f93e4446",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 52,
+      "file": "piano-52.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E3_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E3_01.ogg",
+      "blobSha1": "30fabad9b70f5c99326c7f3de960eb01673cc238",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 56,
+      "file": "piano-56.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs3_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs3_01.ogg",
+      "blobSha1": "08a57d2f911f38e63aa0fd14d621772ab707eb28",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 60,
+      "file": "piano-60.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C4_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C4_01.ogg",
+      "blobSha1": "f845588d8c3023b85664eda15788541eff25a8cb",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 64,
+      "file": "piano-64.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E4_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E4_01.ogg",
+      "blobSha1": "232eb8f51b2f2eadc918ae29a6d3d7df5017966c",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 68,
+      "file": "piano-68.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs4_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs4_01.ogg",
+      "blobSha1": "8dc4d01f2517702bdba5a4970b4d3a53207ecc0b",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 72,
+      "file": "piano-72.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C5_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C5_01.ogg",
+      "blobSha1": "832a54ac52c881cceee2afb2fdee5d5dfce8fb9c",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 76,
+      "file": "piano-76.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E5_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E5_01.ogg",
+      "blobSha1": "2e9927139dd9a5abfe33b3e08c1d82b3e27d924b",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 80,
+      "file": "piano-80.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs5_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs5_01.ogg",
+      "blobSha1": "c73476b5ea12d0f9ce736ca36b24ddd9c2459a4d",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 84,
+      "file": "piano-84.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C6_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C6_01.ogg",
+      "blobSha1": "9d203c8cf9f458c73fd43bc08d099c94a9b05282",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 88,
+      "file": "piano-88.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E6_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E6_01.ogg",
+      "blobSha1": "b8001efcff84026defd002b295a50b572fdc2a05",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 92,
+      "file": "piano-92.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs6_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs6_01.ogg",
+      "blobSha1": "29cf2fd2695916b2f03303f6895f47c39b64bb85",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 96,
+      "file": "piano-96.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C7_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C7_01.ogg",
+      "blobSha1": "13ce65edc4addea74126f5e1e5f34b85036d327a",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 100,
+      "file": "piano-100.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_E7_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_E7_01.ogg",
+      "blobSha1": "ce3b74dfc8accbc6a3aefd0bb4c4cbe9741ac2bd",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 104,
+      "file": "piano-104.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs7_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_Gs7_01.ogg",
+      "blobSha1": "213a3b7729be4f3cef9006bbffd8461f5b79a4ec",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "piano",
+      "midi": 108,
+      "file": "piano-108.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-piano/ogg/INSPiano_Vel03_C8_01.ogg",
+      "sourcePath": "systems/instruments/meta-piano/ogg/INSPiano_Vel03_C8_01.ogg",
+      "blobSha1": "75b6e6d529cc4ebfa3757c0fca5c2b773b369e25",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 40,
+      "file": "guitar-40.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringLowE_Vel01Finger_E2_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringLowE_Vel01Finger_E2_01.ogg",
+      "blobSha1": "2597910937ccbb9c0e04b94bf258069d02190ba4",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 43,
+      "file": "guitar-43.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringLowE_Vel01Finger_G2_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringLowE_Vel01Finger_G2_01.ogg",
+      "blobSha1": "71adb7f73afcd9a44053b7dd99fde44b2f60f3a3",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 46,
+      "file": "guitar-46.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringA_Vel01Finger_As2_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringA_Vel01Finger_As2_01.ogg",
+      "blobSha1": "05ea27731a1c975a0e7b4773c3a6b956f27ec46d",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 49,
+      "file": "guitar-49.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringA_Vel01Finger_Cs3_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringA_Vel01Finger_Cs3_01.ogg",
+      "blobSha1": "667898fe09259fa08cac3a862d263e8f9e5f3d61",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 52,
+      "file": "guitar-52.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringD_Vel01Finger_E3_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringD_Vel01Finger_E3_01.ogg",
+      "blobSha1": "89c2ba024677b98d0c474464d23fbae03d7cd1e4",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 55,
+      "file": "guitar-55.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringG_Vel01Finger_G3_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringG_Vel01Finger_G3_01.ogg",
+      "blobSha1": "1b51583ef2571199f1a9c9f6656cb26db53f6fc8",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 58,
+      "file": "guitar-58.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringG_Vel01Finger_As3_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringG_Vel01Finger_As3_01.ogg",
+      "blobSha1": "7e1968acc6c043701e0d37028cd5f997f01c192f",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 61,
+      "file": "guitar-61.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_Cs4_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_Cs4_01.ogg",
+      "blobSha1": "07908827b88209acaed53265732cf098fd8c1afd",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 64,
+      "file": "guitar-64.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_E4_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_E4_01.ogg",
+      "blobSha1": "731a17a33bfe6e874d3a07ef5c781fbe9b4f9abd",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 67,
+      "file": "guitar-67.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_G4_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_G4_01.ogg",
+      "blobSha1": "bc49f021e9cf95ffe3d98c89887111ad2276160d",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 70,
+      "file": "guitar-70.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_As4_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_As4_01.ogg",
+      "blobSha1": "e907f9eb7aac99f27f6982eaeef60ec0733801ed",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 73,
+      "file": "guitar-73.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_Cs5_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_Cs5_01.ogg",
+      "blobSha1": "c0904bd8ffaf5570d2806ea2c8b134531d91e68b",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 76,
+      "file": "guitar-76.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_E5_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringB_Vel01Finger_E5_01.ogg",
+      "blobSha1": "591fd18e3faf634cd5a4087e82fb3fa248de8640",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 79,
+      "file": "guitar-79.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringHighE_Vel01Finger_G5_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringHighE_Vel01Finger_G5_01.ogg",
+      "blobSha1": "0fb5c4f9f3fe8fbb61eb238e34fd636f5299e5f8",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "guitar",
+      "midi": 82,
+      "file": "guitar-82.mp3",
+      "source": "https://raw.githubusercontent.com/facebookincubator/Meta-open-sound/514c926efecdb3c7812bf00eedf8e5c8d61dd681/systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringHighE_Vel01Finger_As5_01.ogg",
+      "sourcePath": "systems/instruments/meta-nylon-guitar/ogg/INSGuitarNylon_StringHighE_Vel01Finger_As5_01.ogg",
+      "blobSha1": "a32f567841c6af8d910f384da5b6aeba5b9502a7",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "drums",
+      "midi": 36,
+      "file": "drums-36.mp3",
+      "source": "https://raw.githubusercontent.com/sgossner/VCSL/c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e/Membranophones/Struck%20Membranophones/Bass%20Drum%201/BDrumNew_hit_v2_rr1_Sum.wav",
+      "sourcePath": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v2_rr1_Sum.wav",
+      "blobSha1": "90e36064984ad741962e2f033e286bc16758b46c",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "drums",
+      "midi": 38,
+      "file": "drums-38.mp3",
+      "source": "https://raw.githubusercontent.com/sgossner/VCSL/c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e/Membranophones/Struck%20Membranophones/Snare%20Drum%2C%20Modern%201/Snare2_HitNS_v2_rr1_Mid.wav",
+      "sourcePath": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v2_rr1_Mid.wav",
+      "blobSha1": "0a082bfe0ae1d42ddec5123b8ce432cb417e6b26",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "drums",
+      "midi": 42,
+      "file": "drums-42.mp3",
+      "source": "https://raw.githubusercontent.com/sgossner/VCSL/c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e/Idiophones/Struck%20Idiophones/Hi-Hat%20Cymbal/HiHat_HitC_v2_rr1_Mid.wav",
+      "sourcePath": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v2_rr1_Mid.wav",
+      "blobSha1": "6855f948794d15bbc636996256cab0a14839e6a1",
+      "license": "CC0-1.0"
+    },
+    {
+      "instrument": "drums",
+      "midi": 46,
+      "file": "drums-46.mp3",
+      "source": "https://raw.githubusercontent.com/sgossner/VCSL/c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e/Idiophones/Struck%20Idiophones/Hi-Hat%20Cymbal/HiHat_HitO_rr1_Mid.wav",
+      "sourcePath": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitO_rr1_Mid.wav",
+      "blobSha1": "e55c1c8af186f34aee593b05f621aed9b11915b9",
+      "license": "CC0-1.0"
+    }
+  ]
+}

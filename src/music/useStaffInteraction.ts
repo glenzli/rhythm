@@ -1,0 +1,465 @@
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent, type KeyboardEvent, type DragEvent } from 'react';
+import { eventAt, getTrack, insertPitchAt, replacePitchAt, restReplacementDuration, selectedSlot, durationLabel, moveEvent, noteLabel, PPQ, trackClef, type NoteEvent, type Score, type Selection, type Track } from './score';
+import { pitchAfterStaffMove, pitchAtStaffPosition, staffDistance, staffPositionOfPitch, tickAtX, xAtTick, type TimeAnchor } from './staffGeometry';
+
+interface SymbolLayout { x: number; ys: number[] }
+export interface StaffMeasureLayout {
+  trackId: string;
+  bar: number;
+  svg: SVGSVGElement;
+  left: number;
+  right: number;
+  noteStart: number;
+  noteEnd: number;
+  topLine: number;
+  bottomLine: number;
+  stepHeight: number;
+  anchors: TimeAnchor[];
+  notes: Map<number, SymbolLayout>;
+  rests: Map<number, number>;
+}
+
+type DragAxis = 'pitch' | 'time';
+
+export interface StaffPreview {
+  source?: Selection;
+  destination: Selection;
+  axis: DragAxis | 'entry';
+  x: number;
+  ys: number[];
+  topLine: number;
+  bottomLine: number;
+  stepHeight: number;
+  pitches: number[];
+  duration: number;
+  label: string;
+  error: string | null;
+  replace?: boolean;
+  requestedDuration?: number;
+}
+
+interface DragSession {
+  pointerId: number;
+  score: Score;
+  origin: Selection;
+  note: NoteEvent;
+  measure: StaffMeasureLayout;
+  symbol: SymbolLayout;
+  pitchIndex: number;
+  clientX: number;
+  clientY: number;
+  grabX: number;
+  grabY: number;
+  threshold: number;
+  axis: DragAxis | null;
+  preview: StaffPreview | null;
+}
+
+interface Options {
+  score: Score;
+  tracks: Track[];
+  editable: boolean;
+  entryDuration: number | null;
+  draggedDuration: number | null;
+  layouts: Map<string, StaffMeasureLayout>;
+  onSelect: (selection: Selection, extend?: boolean) => void;
+  onSelectRange: (anchor: Selection, end: Selection) => void;
+  onMove: (source: Selection, destination: Selection, pitches: number[]) => void;
+  onInsert: (destination: Selection, duration: number, pitch: number, replace?: boolean) => void;
+}
+
+export function measureLayoutKey(trackId: string, bar: number) { return `${trackId}:${bar}`; }
+
+function selectionFrom(target: EventTarget | null) {
+  if (!(target instanceof Element)) return null;
+  const element = target.closest<SVGElement>('[data-track-id][data-bar]');
+  if (!element?.dataset.trackId) return null;
+  return { trackId: element.dataset.trackId, bar: Number(element.dataset.bar), start: Number(element.dataset.start ?? 0) };
+}
+
+function svgPoint(svg: SVGSVGElement, clientX: number, clientY: number, rect = svg.getBoundingClientRect()) {
+  const viewBox = svg.viewBox.baseVal;
+  return {
+    x: viewBox.x + (clientX - rect.left) * viewBox.width / rect.width,
+    y: viewBox.y + (clientY - rect.top) * viewBox.height / rect.height,
+  };
+}
+
+function measureUnderPointer(layouts: Map<string, StaffMeasureLayout>, clientX: number, clientY: number, offsetX: number, trackId?: string) {
+  const rectangles = new Map<SVGSVGElement, DOMRect>();
+  let best: { measure: StaffMeasureLayout; x: number; rowDistance: number; columnDistance: number } | null = null;
+  for (const measure of layouts.values()) {
+    if (trackId && measure.trackId !== trackId) continue;
+    const rect = rectangles.get(measure.svg) ?? measure.svg.getBoundingClientRect();
+    rectangles.set(measure.svg, rect);
+    if (!rect.width || !rect.height || clientX < rect.left - 15 || clientX > rect.right + 15) continue;
+    if (Math.max(0, rect.top - clientY, clientY - rect.bottom) > 24) continue;
+    const point = svgPoint(measure.svg, clientX, clientY, rect);
+    const rowDistance = Math.abs(point.y - (measure.topLine + measure.bottomLine) / 2) * rect.height / measure.svg.viewBox.baseVal.height;
+    const x = point.x - offsetX;
+    const columnDistance = Math.max(0, measure.left - x, x - measure.right);
+    if (!best || rowDistance < best.rowDistance || (rowDistance === best.rowDistance && columnDistance < best.columnDistance)) {
+      best = { measure, x, rowDistance, columnDistance };
+    }
+  }
+  return best;
+}
+
+function restAtX(measure: StaffMeasureLayout, x: number) {
+  let start: number | null = null;
+  let distance = 11;
+  for (const [tick, restX] of measure.rests) {
+    const gap = Math.abs(restX - x);
+    if (gap <= distance) { start = tick; distance = gap; }
+  }
+  // Neighboring noteheads can be very close in dense measures.
+  if ([...measure.notes.values()].some(note => Math.abs(note.x - x) < distance)) return null;
+  return start;
+}
+
+function sameEdit(a: Selection, aPitches: number[], b: Selection, bPitches: number[]) {
+  return a.trackId === b.trackId && a.bar === b.bar && a.start === b.start
+    && aPitches.length === bPitches.length && aPitches.every((pitch, index) => pitch === bPitches[index]);
+}
+
+function locationLabel(selection: Selection, meter: Score['meter']) {
+  const denominator = Number(meter.split('/')[1]);
+  const beat = 1 + selection.start / (PPQ * 4 / denominator);
+  return `第 ${selection.bar + 1} 小节 · ${beat} 拍`;
+}
+
+export function useStaffInteraction({ score, tracks, editable, entryDuration, draggedDuration, layouts, onSelect, onSelectRange, onMove, onInsert }: Options) {
+  const root = useRef<HTMLDivElement>(null);
+  const session = useRef<DragSession | null>(null);
+  const hover = useRef<StaffPreview | null>(null);
+  const entryPress = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const rangePress = useRef<{ pointerId: number; origin: Selection; x: number; y: number; extend: boolean; dragging: boolean } | null>(null);
+  const ignoreClick = useRef(false);
+  const [preview, setPreview] = useState<StaffPreview | null>(null);
+  const visibleStaffIds = JSON.stringify(tracks.map(track => track.id));
+
+  function clearHover() {
+    if (!hover.current) return;
+    hover.current = null;
+    setPreview(null);
+  }
+
+  function finish() {
+    const drag = session.current;
+    session.current = null;
+    setPreview(null);
+    if (drag && root.current?.hasPointerCapture(drag.pointerId)) {
+      root.current.releasePointerCapture(drag.pointerId);
+    }
+  }
+
+  function finishRange() {
+    const press = rangePress.current;
+    rangePress.current = null;
+    if (press && root.current?.hasPointerCapture(press.pointerId)) root.current.releasePointerCapture(press.pointerId);
+  }
+
+  function selectionAt(clientX: number, clientY: number) {
+    const target = measureUnderPointer(layouts, clientX, clientY, 0);
+    if (!target) return null;
+    const { measure } = target;
+    const hit = selectionFrom(document.elementFromPoint(clientX, clientY));
+    return hit && hit.trackId === measure.trackId && hit.bar === measure.bar ? hit
+      : { trackId: measure.trackId, bar: measure.bar, start: 0 };
+  }
+
+  useEffect(() => {
+    function cancel() {
+      if (session.current) finish();
+      if (rangePress.current) finishRange();
+      entryPress.current = null;
+      clearHover();
+    }
+    function onEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape' && (session.current || hover.current || rangePress.current)) {
+        event.preventDefault();
+        cancel();
+      }
+    }
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, []);
+
+  useEffect(() => {
+    const drag = session.current;
+    if (drag && (drag.score !== score || !tracks.some(track => track.id === drag.origin.trackId) || !editable || entryDuration !== null)) finish();
+    entryPress.current = null;
+    clearHover();
+  }, [score, visibleStaffIds, editable, entryDuration, draggedDuration]);
+
+  function updateEntryPreview(clientX: number, clientY: number, duration = entryDuration, replace = false) {
+    if (duration === null || !editable) return null;
+    const hit = document.elementFromPoint(clientX, clientY)?.closest<SVGElement>('.staff-symbol');
+    const hitSelection = hit && selectionFrom(hit);
+    const measure = (hitSelection && layouts.get(measureLayoutKey(hitSelection.trackId, hitSelection.bar)))
+      || measureUnderPointer(layouts, clientX, clientY, 0)?.measure;
+    if (!measure) {
+      clearHover();
+      return null;
+    }
+    const track = getTrack(score, measure.trackId);
+    const point = svgPoint(measure.svg, clientX, clientY);
+    const direct = hitSelection && hitSelection.trackId === track.id && hitSelection.bar === measure.bar
+      && (replace || hit?.dataset.rest === 'true') ? hitSelection.start : null;
+    const snapped = direct ?? restAtX(measure, point.x);
+    const upper = Math.max(20, measure.topLine - 8 * measure.stepHeight);
+    const lower = Math.min(measure.svg.viewBox.baseVal.height, measure.bottomLine + 8 * measure.stepHeight);
+    if ((snapped === null && (point.x < measure.noteStart || point.x > measure.noteEnd)) || point.y < upper || point.y > lower) {
+      clearHover();
+      return null;
+    }
+
+    const step = Math.round((measure.bottomLine - point.y) / measure.stepHeight);
+    const pitch = pitchAtStaffPosition(step, score.key, track.instrument, trackClef(track));
+    const pitches = [pitch];
+    const destination = { trackId: track.id, bar: measure.bar, start: snapped ?? tickAtX(measure.anchors, point.x) };
+    const replacingRest = selectedSlot(score, destination)?.rest === true;
+    const replacing = replace || replacingRest;
+    const actualDuration = replacingRest ? restReplacementDuration(score, destination, duration) : duration;
+    if (hover.current && hover.current.requestedDuration === duration && hover.current.replace === replacing
+      && sameEdit(hover.current.destination, hover.current.pitches, destination, pitches)) return hover.current;
+
+    let error: string | null = null;
+    try {
+      (replacing ? replacePitchAt : insertPitchAt)(score, destination, actualDuration, pitch);
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    }
+    const position = track.instrument === 'drums' ? staffPositionOfPitch(pitch, score.key, track.instrument, trackClef(track)) : step;
+    hover.current = {
+      destination, axis: 'entry', pitches, duration: actualDuration, requestedDuration: duration, replace: replacing,
+      x: measure.rests.get(destination.start) ?? xAtTick(measure.anchors, destination.start), ys: [measure.bottomLine - position * measure.stepHeight],
+      topLine: measure.topLine, bottomLine: measure.bottomLine, stepHeight: measure.stepHeight,
+      label: error ?? `${noteLabel(track, pitches)} · ${durationLabel(actualDuration)}${replacingRest ? ' · 替换休止符' : ` · ${locationLabel(destination, score.meter)}`}`,
+      error,
+    };
+    setPreview(hover.current);
+    return hover.current;
+  }
+
+  function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!event.isPrimary || event.button !== 0 || session.current || rangePress.current) return;
+    ignoreClick.current = false;
+    const origin = selectionFrom(event.target) ?? selectionAt(event.clientX, event.clientY);
+    const hitSymbol = event.target instanceof Element ? event.target.closest<SVGElement>('.staff-symbol') : null;
+    const noteGlyph = hitSymbol?.dataset.rest === 'false';
+    if (editable && origin && (event.shiftKey || (entryDuration === null && !noteGlyph))) {
+      rangePress.current = { pointerId: event.pointerId, origin, x: event.clientX, y: event.clientY,
+        extend: event.shiftKey, dragging: false };
+      ignoreClick.current = true;
+      event.preventDefault();
+      (hitSymbol ?? event.currentTarget).focus({ preventScroll: true });
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (editable && entryDuration !== null) {
+      entryPress.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+      return;
+    }
+    if (!editable || !(event.target instanceof Element)) return;
+    const group = event.target.closest<SVGElement>('.staff-symbol');
+    if (!group) return;
+    const noteOrigin = selectionFrom(group);
+    if (!noteOrigin) return;
+    const note = eventAt(score, noteOrigin);
+    const measure = layouts.get(measureLayoutKey(noteOrigin.trackId, noteOrigin.bar));
+    const symbol = measure?.notes.get(noteOrigin.start);
+    if (!note || !measure || !symbol) return;
+
+    const rect = measure.svg.getBoundingClientRect();
+    const point = svgPoint(measure.svg, event.clientX, event.clientY, rect);
+    const stepInPixels = measure.stepHeight * rect.height / measure.svg.viewBox.baseVal.height;
+    const pitchIndex = symbol.ys.reduce((nearest, y, index) =>
+      Math.abs(y - point.y) < Math.abs(symbol.ys[nearest] - point.y) ? index : nearest, 0);
+    session.current = {
+      pointerId: event.pointerId, score, origin: noteOrigin, note, measure, symbol, pitchIndex,
+      clientX: event.clientX, clientY: event.clientY, grabX: point.x, grabY: point.y,
+      threshold: Math.max(1.5, Math.min(4, stepInPixels * .7)),
+      axis: null, preview: null,
+    };
+    ignoreClick.current = true;
+    event.preventDefault();
+    group.focus({ preventScroll: true });
+    onSelect(noteOrigin);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function updateDragPreview(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = session.current;
+    if (!drag || drag.pointerId !== event.pointerId) return null;
+    if (drag.score !== score || !tracks.some(track => track.id === drag.origin.trackId) || !editable || entryDuration !== null) {
+      finish();
+      return null;
+    }
+    const track = getTrack(score, drag.origin.trackId);
+    if (!drag.axis) {
+      const dx = Math.abs(event.clientX - drag.clientX);
+      const dy = Math.abs(event.clientY - drag.clientY);
+      if (Math.hypot(dx, dy) < drag.threshold) return null;
+      drag.axis = dx >= dy ? 'time' : 'pitch';
+    }
+
+    let measure = drag.measure;
+    let destination = drag.origin;
+    let pitches = drag.note.pitches;
+    let x = drag.symbol.x;
+    let ys = drag.symbol.ys;
+    if (drag.axis === 'pitch') {
+      const point = svgPoint(measure.svg, event.clientX, event.clientY);
+      const steps = Math.round((drag.grabY - point.y) / measure.stepHeight);
+      const sourcePitch = pitches[drag.pitchIndex];
+      const targetPitch = pitchAfterStaffMove(sourcePitch, steps, score.key, track.instrument);
+      const displacement = track.instrument === 'drums' ? staffDistance(sourcePitch, targetPitch, score.key, track.instrument) : steps;
+      pitches = pitches.map((pitch, index) => index === drag.pitchIndex ? targetPitch : pitch);
+      ys = ys.map((y, index) => index === drag.pitchIndex ? y - displacement * measure.stepHeight : y);
+    } else {
+      const target = measureUnderPointer(layouts, event.clientX, event.clientY, drag.grabX - drag.symbol.x, track.id);
+      if (!target) {
+        drag.preview = null;
+        setPreview(null);
+        return null;
+      }
+      measure = target.measure;
+      const rest = document.elementFromPoint(event.clientX, event.clientY)?.closest<SVGElement>('.staff-symbol[data-rest="true"]');
+      const start = rest && rest.dataset.trackId === track.id && Number(rest.dataset.bar) === measure.bar
+        ? Number(rest.dataset.start) : tickAtX(measure.anchors, target.x);
+      destination = { trackId: track.id, bar: measure.bar, start };
+      x = xAtTick(measure.anchors, start);
+      ys = ys.map(y => y + measure.topLine - drag.measure.topLine);
+    }
+
+    if (drag.preview && sameEdit(drag.preview.destination, drag.preview.pitches, destination, pitches)) return drag.preview;
+    let error: string | null = null;
+    try {
+      moveEvent(score, drag.origin, destination, pitches);
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    }
+    const label = error ?? (drag.axis === 'pitch'
+      ? noteLabel(track, [pitches[drag.pitchIndex]])
+      : locationLabel(destination, score.meter));
+    drag.preview = {
+      source: drag.origin, destination, axis: drag.axis, x, ys, pitches, duration: drag.note.duration,
+      topLine: measure.topLine, bottomLine: measure.bottomLine, stepHeight: measure.stepHeight, label, error,
+    };
+    setPreview(drag.preview);
+    return drag.preview;
+  }
+
+  function onPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const range = rangePress.current;
+    if (range?.pointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - range.x, event.clientY - range.y) > 5) range.dragging = true;
+      if (range.dragging) {
+        const end = selectionAt(event.clientX, event.clientY);
+        if (end) onSelectRange(range.origin, end);
+      }
+      return;
+    }
+    if (editable && entryDuration !== null) {
+      const press = entryPress.current;
+      if (press?.pointerId === event.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 5) {
+        ignoreClick.current = true;
+      }
+      updateEntryPreview(event.clientX, event.clientY);
+    } else {
+      updateDragPreview(event);
+    }
+  }
+
+  function onPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    const range = rangePress.current;
+    if (range?.pointerId === event.pointerId) {
+      finishRange();
+      if (range.dragging) {
+        const end = selectionAt(event.clientX, event.clientY);
+        if (end) onSelectRange(range.origin, end);
+      } else onSelect(range.origin, range.extend);
+      return;
+    }
+    const press = entryPress.current;
+    if (press?.pointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 5) ignoreClick.current = true;
+      entryPress.current = null;
+      return;
+    }
+    const drag = session.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const target = updateDragPreview(event);
+    finish();
+    if (target && !sameEdit(drag.origin, drag.note.pitches, target.destination, target.pitches)) {
+      onMove(drag.origin, target.destination, target.pitches);
+    }
+  }
+
+  function onPointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    if (session.current?.pointerId === event.pointerId) finish();
+    if (rangePress.current?.pointerId === event.pointerId) finishRange();
+    if (entryPress.current?.pointerId === event.pointerId) {
+      entryPress.current = null;
+      ignoreClick.current = true;
+      clearHover();
+    }
+  }
+
+  function onPointerLeave() {
+    if (entryPress.current) ignoreClick.current = true;
+    clearHover();
+  }
+
+  function onClick(event: MouseEvent<HTMLDivElement>) {
+    if (ignoreClick.current) {
+      ignoreClick.current = false;
+      return;
+    }
+    if (editable && entryDuration !== null && event.detail > 0) {
+      const target = updateEntryPreview(event.clientX, event.clientY);
+      if (target) onInsert(target.destination, target.requestedDuration ?? target.duration, target.pitches[0], target.replace);
+      return;
+    }
+    const next = selectionFrom(event.target);
+    if (next) onSelect(next, event.shiftKey);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const next = selectionFrom(event.target);
+    if (next) {
+      event.preventDefault();
+      onSelect(next, event.shiftKey);
+    }
+  }
+
+  function onDragOver(event: DragEvent<HTMLDivElement>) {
+    if (!editable || draggedDuration === null) return;
+    event.preventDefault();
+    const target = updateEntryPreview(event.clientX, event.clientY, draggedDuration, true);
+    event.dataTransfer.dropEffect = target && !target.error ? 'copy' : 'none';
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>) {
+    if (!editable || draggedDuration === null) return;
+    event.preventDefault();
+    const target = updateEntryPreview(event.clientX, event.clientY, draggedDuration, true);
+    clearHover();
+    if (target) onInsert(target.destination, target.requestedDuration ?? target.duration, target.pitches[0], true);
+  }
+
+  function onDragLeave(event: DragEvent<HTMLDivElement>) {
+    if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) clearHover();
+  }
+
+  return {
+    root, preview, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onPointerLeave,
+    onLostPointerCapture: onPointerCancel, onClick, onKeyDown, onDragOver, onDrop, onDragLeave,
+  };
+}
