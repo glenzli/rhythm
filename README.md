@@ -1,70 +1,55 @@
-<p align="center">
-  <img src="public/icon.png" width="96" alt="Rhythm" />
-</p>
+**简体中文** · [English](README.en.md)
 
 # Rhythm
 
-<p align="center">
-  <strong>简体中文</strong> · <a href="./README.en.md">English</a>
-</p>
+<img src="public/icon.png" width="80" alt="Rhythm 图标">
 
-Rhythm 是一款本地优先的 AI 乐谱协作工作台。从哼唱、录音或音乐 Demo 开始，在 Codex 的协助下进行识谱、编曲和增量修正，并在五线谱上直接编辑、合成试听。
+Rhythm 是一款本地优先的乐谱编辑器。从自己的录音、Demo 或已有乐谱开始，在五线谱上编辑音符，用本地采样试听，再和 Codex 一起校对原录音。左侧管理音轨、小节和音频，中间编辑乐谱，右侧查看会话和修改方案。
 
-界面延续 [Storybook Co-Editor](https://github.com/glenzli/storybook-co-editor) 的工作台设计。左侧管理音轨、小节与音频素材，中间显示可编辑的五线谱，右侧通过 Codex 对话协作。
+[下载 macOS 版（Apple 芯片）](https://github.com/glenzli/rhythm/releases/latest)
 
-![Rhythm 的双手钢琴谱、左侧音轨及右侧待发送的改谱请求](docs/images/editor.png)
+![Rhythm 浅色界面。左侧是音轨和小节，中间是示例乐谱《晨光》，右侧是 Codex 会话。](docs/images/editor.png)
 
-界面截图使用原创示例乐谱，右侧展示一条待发送的编辑需求。
+*简体中文 · 浅色外观。打开 [英文 README](README.en.md) 可查看深色界面。*
 
-## 主要功能
+## 从录音到可编辑乐谱
 
-- **AI 辅助识谱** — 导入音频或直接录音，Codex 可分段听辨，并结合本地节拍、起音、谐波音高候选和音高时间谱图整理乐谱。
-- **连续改谱与对照** — Codex 以当前乐谱为基线，按需分析原曲，使用私有草稿反复合成、比较并修正。用户审核后应用结构化修改提案。
-- **五线谱编辑** — 钢琴双手谱表、和弦、休止符及多音轨，支持点击输入、音符拖拽、时值调整、局部选区、撤销和重做。
-- **合成试听** — 本地钢琴、尼龙弦吉他与鼓组采样，支持速度调整、循环、节拍器和独立音轨静音。
-- **项目管理** — 最近项目、本机恢复草稿、文件关联和后台自动保存。项目使用 `.rhythm` 格式，并支持 MusicXML 导入导出与 MIDI 导出。
+1. 新建乐谱，或打开 `.rhythm` / MusicXML 文件。
+2. 在左侧「素材」里导入音频或录音。导入的文件会附加到右侧会话。
+3. 告诉 Codex 要识别的范围。例如「按原录音转录前四小节，分别还原右手旋律和左手低音，合成对照后提交修改方案」。
+4. 审阅声学分析和乐谱提案，点击「应用修改」。在谱面上修正音高、节奏和休止符，再试听核对。
 
-![Rhythm 启动页及最近项目](docs/images/welcome.png)
+Codex 使用本机已登录的 App Server，通过 Rhythm 提供的工具读取音频片段、节拍、起音和音高候选。它可以在私有草稿里试改并对照原音频。后续对话基于当前谱面进行，已经分析的录音区间可以复用。
 
-## 从 Demo 到乐谱
+无需连接 Codex 也能手工编辑和试听。项目和声学缓存保存在本机。启用 AI 会话时，所需的乐谱上下文、用户消息和按需请求的音频片段及分析结果会发送给所选模型服务。
 
-1. 新建乐谱或打开已有的 `.rhythm` / MusicXML 文件。
-2. 在**素材**中导入音频或开始录音。
-3. 在右侧**会话**选中素材，并描述希望识谱或修改的内容。可以提出以下请求。
+## 编辑与试听
 
-   > 请分段识别这首 Demo，尽可能还原钢琴双手和伴奏，合成对照后再提交乐谱修改方案。
+- 钢琴支持双手谱表，也可以添加尼龙弦吉他和鼓组音轨。可以编辑和弦和休止符，拖动音符调整拍位和音高，选择连续小节，再进行局部编辑。
+- 播放使用内置采样，谱面光标跟随当前位置。支持循环、调速、音轨静音和播放时的节拍器。
+- 窗口右上角的「设置」可切换简体中文或 English，以及跟随系统、浅色和深色外观。
+- 标题栏右侧红色圆圈 × 关闭当前项目并返回最近项目。命名项目的修改自动保存，未命名的编辑可从本机草稿恢复。
 
-4. 检查 Codex 的分析记录和提案，点击**应用修改**，然后在编辑区调整音符并试听。
-5. 在谱面选中相关小节继续对话，例如要求保留主旋律、简化左手伴奏或修正某段音高。后续提案基于最新曲谱生成。
-
-Rhythm 的声学分析使用 Symphonia 和 RustFFT。模型通过本地动态工具按需获取原曲片段和数值证据，建立临时乐谱草稿，进行采样合成对照。原曲的分析结果按录音内容指纹与分析版本持久化，后续可直接复用已分析的区间。
-
-桌面端通过本机已登录的 Codex App Server 使用模型，模型目录中有 GPT-6.3 Astra 时优先选用。连续消息复用原生隔离线程。重启后从项目会话记录、编辑约束和原曲对齐参考恢复上下文。项目及声学缓存保存在本机，AI 对话会将相关乐谱上下文、用户要求与模型按需请求的音频片段和分析证据提供给所选模型服务。
-
-## 编辑与快捷键
-
-| 操作 | 快捷键 / 手势 |
+| 操作 | 快捷键或手势 |
 | --- | --- |
-| 鼠标选择工具 | `V` 或 `Esc` |
-| 音符输入 | `N`，选好时值后点击谱面 |
-| 音符位置与音高 | 左右 / 上下拖拽 |
-| 音符与休止符互换 | `R` |
-| 多小节选段 | `Shift` 点击或从空白谱面拖选 |
-| 撤销 / 重做 | `⌘Z` / `⌘Shift Z` |
-| 保存 / 另存为 | `⌘S` / `⌘Shift S` |
+| 鼠标选择 / 音符输入 | V 或 Esc / N |
+| 改变拍位 / 改变音高 | 左右拖动 / 上下拖动 |
+| 切换音符和休止符 | R |
+| 选择连续小节 | Shift 点击，或从空白谱面拖选 |
+| 撤销 / 重做 | ⌘Z / ⌘Shift Z |
+| 保存 / 另存为 | ⌘S / ⌘Shift S |
 
-音符可从时值工具栏直接拖到休止符。可用空拍不足时自动适配时值，剩余时值重新记为休止符。选择连续小节或钢琴双手区域后，Codex 的修改范围由宿主校验。
+## 项目文件
 
-## 项目格式与当前范围
+`.rhythm` 是版本化 JSON，包含可编辑乐谱、嵌入音频、会话记录和录音对齐参考。Rhythm 支持 MusicXML 导入和导出，以及 MIDI 导出。
 
-- `.rhythm` 使用版本化 JSON，保存结构化乐谱、内嵌音频素材、会话记录、编辑约束和原曲对齐参考。
-- 乐谱使用每四分音符 480 ticks。目前每份乐谱支持最多 64 小节、12 音轨，适用于常见拍号、调号、时值和和弦。
-- MusicXML 4.0 用于乐谱交换，支持双手钢琴谱表、固定拍号、调号和速度、单谱表单一记谱声部及常规时值。复杂复调、连音组和跨小节延音仍需扩展。
-- 音乐识谱依赖录音质量、后续听辨和模型推理。混合录音中的多乐器重叠、泛音及快速音符会带来不确定性，声学诊断和听感对照用于辅助人工修正。
+每份谱最多支持 64 小节和 12 音轨。MusicXML 交换覆盖固定拍号、调号和速度、双手钢琴谱表及单谱表单声部。多声部、连音组和跨小节延音尚不在支持范围内。混合录音中的泛音、重叠音符和快速装饰音需要结合原音频人工核对。
 
-## 本地开发
+## 安装和本地运行
 
-当前主要在 macOS Apple Silicon 上开发和验证。需要 Node.js 22.12 或更新版本、稳定版 Rust，以及 macOS Xcode Command Line Tools。音频工具会话使用支持 `isolatedDynamicTools` 和音频工具响应的 Codex App Server。
+从 [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest) 下载适用于 Apple 芯片的 DMG，打开后将 Rhythm 拖入「应用程序」。首版未经过 Apple 公证。
+
+从源码运行需要 Node.js 22.12 或更新版本、稳定版 Rust 和 Xcode Command Line Tools。
 
 ```sh
 git clone https://github.com/glenzli/rhythm.git
@@ -73,43 +58,11 @@ npm ci
 npm run desktop
 ```
 
-通过本机已登录的 Codex CLI 使用 AI 对话。可以通过 `RHYTHM_CODEX_BIN` 指定可执行文件的绝对路径。
-
-```sh
-RHYTHM_CODEX_BIN=/path/to/codex npm run desktop
-```
+AI 会话需要本机已登录、支持动态声学工具的 Codex CLI。Rhythm 在账号目录提供 GPT-6.3 Astra 时会优先选择它。可用 `RHYTHM_CODEX_BIN` 指定 CLI 的绝对路径。
 
 - `npm run desktop:build` 构建 macOS 应用包。
-- `npm run dev` 启动浏览器预览，可使用手工乐谱编辑和合成试听。桌面端提供本机 Codex 连接与原生文件操作。
-- WebM / Ogg 中的 Opus 音频可通过本机 FFmpeg 解码。重新生成 bundled samples（下文）也需要 FFmpeg。
+- `npm run dev` 打开浏览器预览，可编辑和试听乐谱。
+- `npm test`、`npm run build` 和 `cargo test --manifest-path src-tauri/Cargo.toml` 分别检查前端逻辑、前端构建和原生代码。
+- WebM 或 Ogg 的 Opus 音频可借助本机 FFmpeg 解码。
 
-## 音源与技术实现
-
-钢琴及尼龙弦吉他使用 Meta Open Sound，底鼓、军鼓与开闭镲使用 Versilian Community Sample Library，精选采样均为 CC0。详见[采样来源及许可](public/samples/README.md)和[精确来源清单](public/samples/manifest.json)。播放使用最近的记录音高、等温律移调与振幅包络。
-
-- Tauri 和 Rust — 原生桌面应用、项目文件、声学分析及 Codex App Server 连接。
-- React、TypeScript 和 VexFlow — 编辑界面、乐谱排版及交互。
-- [采样准备脚本](scripts/fetch-samples.py) · [图标源文件](design/rhythm-icon.svg)。
-
-## 开发验证
-
-```sh
-npm test
-npm run build
-cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-cargo test --manifest-path src-tauri/Cargo.toml
-```
-
-以下真实 Codex 验收默认跳过，显式运行时使用已登录的本机账号和合成乐谱 / 录音。
-
-```sh
-cargo test --manifest-path src-tauri/Cargo.toml live_score_turn -- --ignored --nocapture
-cargo test --manifest-path src-tauri/Cargo.toml live_audio_score_turn -- --ignored --nocapture
-cargo test --manifest-path src-tauri/Cargo.toml live_continuing_score_session -- --ignored --nocapture
-```
-
-可另外使用自己的录音检查本地声学分析。
-
-```sh
-RHYTHM_AUDIO_FIXTURE=/path/to/recording.mp3 cargo test --manifest-path src-tauri/Cargo.toml inspect_audio_fixture -- --ignored --nocapture
-```
+编辑器使用 React、TypeScript 和 VexFlow。Tauri 和 Rust 负责桌面集成、文件和 Codex 会话，Symphonia 与 RustFFT 用于声学分析。内置钢琴和吉他采样来自 Meta Open Sound，鼓组来自 Versilian Community Sample Library，采样均为 CC0。[音源和许可](public/samples/README.md) · [采样清单](public/samples/manifest.json)
