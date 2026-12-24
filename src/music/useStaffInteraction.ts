@@ -15,6 +15,7 @@ export interface StaffMeasureLayout {
   bottomLine: number;
   stepHeight: number;
   anchors: TimeAnchor[];
+  playheadAnchors: TimeAnchor[];
   notes: Map<number, SymbolLayout>;
   rests: Map<number, number>;
 }

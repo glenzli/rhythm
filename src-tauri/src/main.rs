@@ -2,6 +2,7 @@
 
 mod acoustic_cache;
 mod audio_analysis;
+mod audio_output;
 mod audio_pcm;
 mod audio_render;
 mod codex;
@@ -17,6 +18,10 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(codex::Jobs::default())
+        .setup(|app| {
+            audio_output::watch(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             project_io::write_document,
             project_io::read_launch_project,

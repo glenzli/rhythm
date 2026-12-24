@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, StaveNote, Voice } from 'vexflow/bravura';
-import { barTicks, durations, inMeasureRange, noteLabel, pianoHand, slots, trackClef, type MeasureRange, type Score, type Selection, type Track } from './score';
-import { notationKey } from './staffGeometry';
+import { barTicks, durations, inMeasureRange, NOTE_GRID, noteLabel, pianoHand, slots, trackClef, type MeasureRange, type Score, type Selection, type Track } from './score';
+import { notationKey, playheadAnchors, scoreTickPosition, xAtTick } from './staffGeometry';
 import { measureLayoutKey, useStaffInteraction, type StaffPreview, type StaffMeasureLayout } from './useStaffInteraction';
 
 const WIDTH = 776;
@@ -14,6 +14,7 @@ interface Props {
   selection: Selection;
   range: MeasureRange | null;
   soundingTick: number | null;
+  playheadTick: number | null;
   editable: boolean;
   entryDuration: number | null;
   draggedDuration: number | null;
@@ -70,7 +71,7 @@ interface SystemProps extends Pick<Props, 'score' | 'tracks' | 'selection' | 'ra
   preview: StaffPreview | null;
 }
 
-function StaffSystem({ score, tracks, selection, range, soundingTick, editable, entryDuration, first, count, layouts, preview }: SystemProps) {
+const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range, soundingTick, editable, entryDuration, first, count, layouts, preview }: SystemProps) {
   const root = useRef<HTMLDivElement>(null);
   const dragSource = preview?.source;
   const capacity = barTicks(score.meter);
@@ -171,7 +172,7 @@ function StaffSystem({ score, tracks, selection, range, soundingTick, editable, 
           trackId: track.id, bar, svg, left: x, right: x + width,
           noteStart: stave.getNoteStartX(), noteEnd: stave.getNoteEndX(),
           topLine: stave.getYForLine(0), bottomLine: stave.getYForLine(4),
-          stepHeight: stave.getSpacingBetweenLines() / 2, anchors: [], notes: new Map(), rests: new Map(),
+          stepHeight: stave.getSpacingBetweenLines() / 2, anchors: [], playheadAnchors: [], notes: new Map(), rests: new Map(),
         };
         const hand = pianoHand(track);
         symbols.forEach((symbol, i) => {
@@ -210,8 +211,11 @@ function StaffSystem({ score, tracks, selection, range, soundingTick, editable, 
       const anchors = Array.from(positions, ([tick, xs]) => ({ tick, x: xs.reduce((sum, value) => sum + value, 0) / xs.length }))
         .sort((a, b) => a.tick - b.tick);
       anchors.push({ tick: capacity, x: Math.max(staves[0].getNoteEndX(), anchors[anchors.length - 1].x + 1) });
+      const cursorAnchors = playheadAnchors(anchors, geometries,
+        staves[0].getNoteStartX(), staves[0].getNoteEndX());
       for (const geometry of geometries) {
         geometry.anchors = anchors;
+        geometry.playheadAnchors = cursorAnchors;
         const key = measureLayoutKey(geometry.trackId, bar);
         renderedMeasures.set(key, geometry);
         layouts.set(key, geometry);
@@ -234,13 +238,8 @@ function StaffSystem({ score, tracks, selection, range, soundingTick, editable, 
       const start = Number(element.dataset.start);
       const selected = selection.trackId === element.dataset.trackId && selection.bar === bar;
       const inRange = !!range && inMeasureRange(range, element.dataset.trackId ?? '', bar);
-      const playing = soundingTick !== null && Math.floor(soundingTick / capacity) === bar;
-      const notePlaying = playing && soundingTick! % capacity >= start
-        && soundingTick! % capacity < start + Number(element.dataset.duration);
       element.classList.toggle('bar-selected', (range ? inRange : selected) && element.classList.contains('bar-area'));
-      element.classList.toggle('bar-playing', playing && element.classList.contains('bar-area'));
       element.classList.toggle('symbol-selected', range ? inRange && element.classList.contains('staff-symbol') : selected && selection.start === start);
-      element.classList.toggle('symbol-playing', !!notePlaying);
       element.classList.toggle('symbol-drag-origin', !!dragSource && dragSource.trackId === element.dataset.trackId
         && dragSource.bar === bar && dragSource.start === start);
       if (element.classList.contains('staff-symbol')) {
@@ -250,26 +249,124 @@ function StaffSystem({ score, tracks, selection, range, soundingTick, editable, 
         else element.removeAttribute('aria-description');
       }
     }
-  }, [selection, range, soundingTick, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration]);
+  }, [selection, range, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration]);
+
+  useEffect(() => {
+    const container = root.current;
+    if (!container) return;
+    const playingBar = soundingTick === null ? -1 : Math.floor(soundingTick / capacity);
+    const tick = soundingTick === null ? -1 : soundingTick - playingBar * capacity;
+    for (const element of container.querySelectorAll<SVGElement>('[data-bar]')) {
+      const playing = Number(element.dataset.bar) === playingBar;
+      const start = Number(element.dataset.start);
+      const notePlaying = playing && tick >= start && tick < start + Number(element.dataset.duration);
+      element.classList.toggle('bar-playing', playing && element.classList.contains('bar-area'));
+      element.classList.toggle('symbol-playing', notePlaying);
+    }
+  }, [soundingTick, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count]);
 
   return <div className="staff-system">
     <div className="staff-render" ref={root}/>
     {preview && preview.destination.bar >= first && preview.destination.bar < first + count
       && <NotePreview preview={preview} instrument={upperTrack.instrument} height={height}/>}
   </div>;
+});
+
+interface Playhead { group: SVGGElement; line: SVGLineElement }
+
+function createPlayhead(): Playhead {
+  const ns = 'http://www.w3.org/2000/svg';
+  const group = document.createElementNS(ns, 'g');
+  group.setAttribute('class', 'staff-playhead');
+  group.setAttribute('aria-hidden', 'true');
+  const line = document.createElementNS(ns, 'line');
+  line.setAttribute('x1', '0');
+  line.setAttribute('x2', '0');
+  line.setAttribute('y1', '0');
+  const cap = document.createElementNS(ns, 'path');
+  cap.setAttribute('d', 'M-4 -7H4L0 0Z');
+  group.append(line, cap);
+  return { group, line };
+}
+
+function followPlayhead(svg: SVGSVGElement, x: number, followSystem: boolean) {
+  const scroll = svg.closest<HTMLElement>('.score-scroll');
+  if (!scroll) return;
+  const overflow = scroll.scrollWidth - scroll.clientWidth;
+  if (!followSystem && overflow <= 1) return;
+  const viewport = scroll.getBoundingClientRect();
+  const staff = svg.getBoundingClientRect();
+  const margin = 16;
+  let top = scroll.scrollTop;
+  let left = scroll.scrollLeft;
+  if (followSystem && (staff.top < viewport.top + margin || staff.bottom > viewport.bottom - margin)) {
+    top = Math.max(0, Math.min(scroll.scrollHeight - scroll.clientHeight,
+      top + staff.top - viewport.top - margin));
+  }
+  if (overflow > 1) {
+    const cursorX = staff.left + staff.width * x / svg.viewBox.baseVal.width;
+    const right = viewport.left + scroll.clientWidth;
+    if (cursorX < viewport.left + margin || cursorX > right - margin) {
+      left = Math.max(0, Math.min(overflow, left + cursorX - viewport.left - scroll.clientWidth / 2));
+    }
+  }
+  if (Math.abs(top - scroll.scrollTop) <= 1 && Math.abs(left - scroll.scrollLeft) <= 1) return;
+  // At high zoom, follow both axes together so a horizontal correction cannot
+  // cancel an in-flight vertical scroll.
+  const behavior = overflow <= 1 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto';
+  scroll.scrollTo({ top, left, behavior });
 }
 
 export default function Staff(props: Props) {
   const layouts = useRef(new Map<string, StaffMeasureLayout>());
+  const playhead = useRef<Playhead | null>(null);
+  const wasPlaying = useRef(false);
   const { root, preview, ...pointerHandlers } = useStaffInteraction({ ...props, layouts: layouts.current });
+  const capacity = barTicks(props.score.meter);
+  const playing = props.soundingTick !== null;
+  const highlightTick = props.soundingTick === null ? null : Math.floor(props.soundingTick / NOTE_GRID) * NOTE_GRID;
+  const playingBar = highlightTick === null ? -1 : Math.floor(highlightTick / capacity);
+
+  useEffect(() => {
+    if (props.playheadTick === null) {
+      playhead.current?.group.remove();
+      wasPlaying.current = false;
+      return;
+    }
+    const { bar, tick } = scoreTickPosition(props.playheadTick, capacity, props.tracks[0].measures.length);
+    const upper = layouts.current.get(measureLayoutKey(props.tracks[0].id, bar));
+    if (!upper) {
+      playhead.current?.group.remove();
+      wasPlaying.current = false;
+      return;
+    }
+    const lower = props.tracks[1] && layouts.current.get(measureLayoutKey(props.tracks[1].id, bar));
+    const x = xAtTick(upper.playheadAnchors, tick);
+    const top = Math.max(14, upper.topLine - 12);
+    const bottom = Math.min(upper.svg.viewBox.baseVal.height - 4, (lower?.bottomLine ?? upper.bottomLine) + 12);
+    const cursor = playhead.current ??= createPlayhead();
+    const nextSystem = cursor.group.parentNode !== upper.svg;
+    if (nextSystem) upper.svg.append(cursor.group);
+    cursor.group.setAttribute('transform', `translate(${x} ${top})`);
+    cursor.group.classList.toggle('paused', !playing);
+    cursor.line.setAttribute('y2', String(bottom - top));
+    followPlayhead(upper.svg, x, nextSystem || (playing && !wasPlaying.current));
+    wasPlaying.current = playing;
+  }, [props.playheadTick, playing, props.tracks, props.score.key, props.score.meter, props.barsPerSystem, capacity]);
+
+  useEffect(() => () => { playhead.current?.group.remove(); }, []);
+
   const entering = props.editable && props.entryDuration !== null;
   const dragging = preview && preview.axis !== 'entry';
   return <div className={'systems' + (props.editable ? ' staff-editable' : '') + (entering ? ' staff-entering' : '') + (dragging ? ' staff-dragging' : '')}
     ref={root} tabIndex={-1} {...pointerHandlers} onDragStart={event => event.preventDefault()}>
     {Array.from({ length: Math.ceil(props.tracks[0].measures.length / props.barsPerSystem) }, (_, index) => {
       const first = index * props.barsPerSystem;
-      return <StaffSystem key={first} {...props} layouts={layouts.current} preview={preview} first={first}
-        count={Math.min(props.barsPerSystem, props.tracks[0].measures.length - first)} />;
+      const count = Math.min(props.barsPerSystem, props.tracks[0].measures.length - first);
+      return <StaffSystem key={first} score={props.score} tracks={props.tracks} selection={props.selection}
+        range={props.range} editable={props.editable} entryDuration={props.entryDuration}
+        soundingTick={playingBar >= first && playingBar < first + count ? highlightTick : null}
+        layouts={layouts.current} preview={preview} first={first} count={count} />;
     })}
   </div>;
 }

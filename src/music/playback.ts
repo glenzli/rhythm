@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { audioContext, AudioOutputChangedError, AudioOutputUnavailableError, isCurrentAudioContext, OUTPUT_SETTLE_MS, resetAudioContext } from './audioOutput';
 import { barCount, barTicks, PPQ, type Instrument, type Score } from './score';
 
 interface Sample { instrument: Instrument; midi: number; file: string }
 interface Bank { samples: Sample[] }
-let audio: AudioContext | undefined;
+let decoder: OfflineAudioContext | undefined;
 let bankPromise: Promise<Bank> | undefined;
 const buffers = new Map<string, Promise<AudioBuffer>>();
 
-async function audioContext() {
-  audio ??= new AudioContext();
-  if (audio.state !== 'running') await audio.resume();
-  return audio;
-}
 const sampleBase = () => new URL('samples/', document.baseURI);
 function fetchBank() {
   bankPromise ??= fetch(new URL('manifest.json', sampleBase())).then(async response => {
@@ -27,12 +24,14 @@ function sampleFor(bank: Bank, instrument: Instrument, midi: number) {
   if (!sample) throw new Error('缺少所选乐器的采样');
   return sample;
 }
-function getBuffer(ctx: AudioContext, sample: Sample) {
+function getBuffer(sample: Sample) {
   const existing = buffers.get(sample.file);
   if (existing) return existing;
   const pending = fetch(new URL(sample.file, sampleBase())).then(async response => {
     if (!response.ok) throw new Error('音源加载失败：' + sample.file);
-    return ctx.decodeAudioData(await response.arrayBuffer());
+    // The bundled samples are 44.1 kHz. Decode independently of the live output.
+    decoder ??= new OfflineAudioContext(1, 1, 44100);
+    return decoder.decodeAudioData(await response.arrayBuffer());
   }).catch(error => { buffers.delete(sample.file); throw error; });
   buffers.set(sample.file, pending);
   return pending;
@@ -52,10 +51,13 @@ export function scoreSounds(score: Score): SoundEvent[] {
 }
 
 function schedule(ctx: AudioContext, destination: AudioNode, buffer: AudioBuffer, sample: Sample,
-  pitch: number, at: number, duration: number, level: number) {
+  pitch: number, at: number, duration: number, level: number, elapsed = 0) {
+  const rate = 2 ** ((pitch - sample.midi) / 12);
+  const bufferOffset = elapsed * rate;
+  if (bufferOffset >= buffer.duration) return null;
   const source = ctx.createBufferSource();
   source.buffer = buffer;
-  source.playbackRate.value = 2 ** ((pitch - sample.midi) / 12);
+  source.playbackRate.value = rate;
   const gain = ctx.createGain();
   const end = sample.instrument === 'drums' ? at + Math.min(buffer.duration, 2.5) : at + duration;
   const release = sample.instrument === 'piano' ? .19 : .11;
@@ -66,128 +68,235 @@ function schedule(ctx: AudioContext, destination: AudioNode, buffer: AudioBuffer
   source.connect(gain);
   gain.connect(destination);
   source.onended = () => { source.disconnect(); gain.disconnect(); };
-  source.start(at);
+  source.start(at, bufferOffset);
   source.stop(Math.max(at + .008, end + release));
   return source;
 }
 
 export async function audition(instrument: Instrument, pitches: number[]) {
   if (!pitches.length) return;
-  const ctx = await audioContext();
-  const bank = await fetchBank();
-  const samples = pitches.map(pitch => sampleFor(bank, instrument, pitch));
-  const loaded = await Promise.all(samples.map(sample => getBuffer(ctx, sample)));
-  const at = ctx.currentTime + .03;
-  pitches.forEach((pitch, index) => schedule(ctx, ctx.destination, loaded[index], samples[index], pitch, at, .4, .4 / Math.sqrt(pitches.length)));
+  try {
+    const [ctx, bank] = await Promise.all([audioContext(), fetchBank()]);
+    const samples = pitches.map(pitch => sampleFor(bank, instrument, pitch));
+    const loaded = await Promise.all(samples.map(getBuffer));
+    if (!isCurrentAudioContext(ctx)) return;
+    const at = ctx.currentTime + .03;
+    pitches.forEach((pitch, index) => schedule(ctx, ctx.destination, loaded[index], samples[index], pitch, at, .4, .4 / Math.sqrt(pitches.length)));
+  } catch (error) {
+    if (!(error instanceof AudioOutputChangedError)) throw error;
+  }
 }
+
+interface PlaybackSession { cancel: () => void; recover: (outputChanged: boolean) => void }
+interface PlaybackGraph {
+  ctx: AudioContext;
+  bus: GainNode;
+  compressor: DynamicsCompressorNode;
+  sources: AudioBufferSourceNode[];
+  stateChanged: () => void;
+}
+interface PreparedSound { event: SoundEvent; sample: Sample; buffer: AudioBuffer }
 
 export function usePlayback() {
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
   const [position, setPosition] = useState(0);
   const [error, setError] = useState('');
-  const active = useRef<(() => void) | null>(null);
+  const active = useRef<PlaybackSession | null>(null);
   const tickRef = useRef(0);
   const seek = useCallback((tick: number) => {
     tickRef.current = Math.max(0, tick);
     setPosition(tickRef.current);
   }, []);
   const stop = useCallback((reset = false) => {
-    active.current?.();
+    active.current?.cancel();
     if (reset) seek(0);
   }, [seek]);
-  useEffect(() => () => { active.current?.(); }, []);
+  const outputChanged = useCallback(() => {
+    if (active.current) active.current.recover(true);
+    else resetAudioContext();
+  }, []);
+  useEffect(() => () => { active.current?.cancel(); }, []);
   const play = useCallback(async (score: Score, loop = false, metronome = false) => {
     stop();
+    // A fresh desktop transport also recovers if a driver change went unreported.
+    if (isTauri()) resetAudioContext();
     const length = barCount(score) * barTicks(score.meter);
-    const offset = tickRef.current >= length ? 0 : tickRef.current;
-    seek(offset);
+    seek(tickRef.current >= length ? 0 : tickRef.current);
     setError('');
     setLoading(true);
     let frame = 0;
-    let bus: GainNode | undefined;
-    let compressor: DynamicsCompressorNode | undefined;
-    let sources: AudioBufferSourceNode[] = [];
-    const cancel = () => {
-      if (active.current !== cancel) return;
-      active.current = null;
+    let restartTimer: ReturnType<typeof setTimeout> | undefined;
+    let run = 0;
+    let graph: PlaybackGraph | undefined;
+    let recoveredContext = false;
+    let prepared: Promise<PreparedSound[]> | undefined;
+
+    function releaseGraph(mode: 'fade' | 'immediate' | 'natural') {
       cancelAnimationFrame(frame);
-      if (bus && audio) {
-        const now = audio.currentTime;
-        bus.gain.setTargetAtTime(0, now, .006);
-        for (const source of sources) { try { source.stop(now + .03); } catch { /* already ended */ } }
-        const oldBus = bus;
-        const oldCompressor = compressor;
-        window.setTimeout(() => { oldBus.disconnect(); oldCompressor?.disconnect(); }, 60);
+      const current = graph;
+      graph = undefined;
+      if (!current) return;
+      current.ctx.removeEventListener('statechange', current.stateChanged);
+      const disconnect = () => { current.bus.disconnect(); current.compressor.disconnect(); };
+      if (mode === 'natural') {
+        setTimeout(disconnect, 300);
+        return;
       }
+      const fade = mode === 'fade' && current.ctx.state === 'running';
+      const now = current.ctx.currentTime;
+      if (fade) current.bus.gain.setTargetAtTime(0, now, .006);
+      for (const source of current.sources) {
+        try { source.stop(now + (fade ? .03 : 0)); } catch { /* already ended */ }
+      }
+      if (fade) setTimeout(disconnect, 60);
+      else disconnect();
+    }
+
+    function cancel() {
+      if (active.current !== session) return;
+      active.current = null;
+      run++;
+      clearTimeout(restartTimer);
+      releaseGraph('fade');
       setPlaying(false);
       setLoading(false);
-    };
-    active.current = cancel;
-    try {
-      const ctx = await audioContext();
-      const bank = await fetchBank();
-      const events = scoreSounds(score);
-      if (metronome) {
-        const beatTicks = score.meter === '6/8' ? PPQ / 2 : PPQ;
-        for (let tick = 0; tick < length; tick += beatTicks) events.push({
-          instrument: 'drums', pitch: 42, tick, duration: 60,
-          level: tick % barTicks(score.meter) === 0 ? .3 : .16,
-        });
-      }
-      const prepared = await Promise.all(events.map(async event => {
-        const sample = sampleFor(bank, event.instrument, event.pitch);
-        return { event, sample, buffer: await getBuffer(ctx, sample) };
-      }));
-      if (active.current !== cancel) return;
-      bus = ctx.createGain();
-      bus.gain.value = .75;
-      compressor = ctx.createDynamicsCompressor();
-      const currentCompressor = compressor;
-      compressor.threshold.value = -12;
-      bus.connect(compressor);
-      compressor.connect(ctx.destination);
-      const currentBus = bus;
-      const seconds = 60 / score.bpm / PPQ;
-      let startTime = ctx.currentTime + .055;
-      let startTick = offset;
-      function enqueue() {
-        sources = [];
-        for (const { event, sample, buffer } of prepared) {
-          if (event.tick < startTick) continue;
-          sources.push(schedule(ctx, currentBus, buffer, sample, event.pitch,
-            startTime + (event.tick - startTick) * seconds, event.duration * seconds, event.level));
-        }
-      }
-      enqueue();
-      setLoading(false);
-      setPlaying(true);
-      function animate() {
-        if (active.current !== cancel) return;
-        const current = startTick + Math.max(0, (ctx.currentTime - startTime) / seconds);
-        if (current >= length) {
-          if (loop) {
-            startTime += (length - startTick) * seconds;
-            startTick = 0;
-            seek(0);
-            enqueue();
-          } else {
-            // Let the final note's release ring briefly before disconnecting.
-            active.current = null;
-            seek(0);
-            setPlaying(false);
-            window.setTimeout(() => { currentBus.disconnect(); currentCompressor.disconnect(); }, 300);
-            return;
-          }
-        } else seek(current);
-        frame = requestAnimationFrame(animate);
-      }
-      frame = requestAnimationFrame(animate);
-    } catch (reason) {
-      if (active.current !== cancel) return;
-      cancel();
-      setError(reason instanceof Error ? reason.message : '无法启动音频');
     }
+
+    function recover(routeChanged: boolean) {
+      if (active.current !== session) return;
+      if (!routeChanged && recoveredContext) {
+        cancel();
+        resetAudioContext();
+        setError('音频输出中断，请重新点击播放');
+        return;
+      }
+      recoveredContext = !routeChanged;
+      run++;
+      clearTimeout(restartTimer);
+      releaseGraph('immediate');
+      resetAudioContext();
+      setPlaying(false);
+      setLoading(true);
+      restartTimer = setTimeout(() => {
+        if (active.current === session) void start();
+      }, OUTPUT_SETTLE_MS);
+    }
+
+    async function prepare() {
+      const bank = await fetchBank();
+      const clickSample = metronome ? sampleFor(bank, 'drums', 42) : undefined;
+      const notes = Promise.all(scoreSounds(score).map(async event => {
+        const sample = sampleFor(bank, event.instrument, event.pitch);
+        return { event, sample, buffer: await getBuffer(sample) };
+      }));
+      if (!clickSample) return notes;
+
+      const [sounds, buffer] = await Promise.all([notes, getBuffer(clickSample)]);
+      // Set the metronome levels relative to the sample peak so the quiet hi-hat cuts through the score.
+      let peak = 0;
+      for (const value of buffer.getChannelData(0)) peak = Math.max(peak, Math.abs(value));
+      if (peak === 0) return sounds;
+
+      const measureTicks = barTicks(score.meter);
+      const beatTicks = score.meter === '6/8' ? PPQ / 2 : PPQ;
+      for (let tick = 0; tick < length; tick += beatTicks) sounds.push({
+        event: {
+          instrument: 'drums', pitch: 42, tick, duration: 60,
+          level: (tick % measureTicks === 0 ? .3 : .16) / peak,
+        },
+        sample: clickSample,
+        buffer,
+      });
+      return sounds;
+    }
+
+    async function start() {
+      const currentRun = ++run;
+      const isCurrent = () => active.current === session && currentRun === run;
+      try {
+        prepared ??= prepare();
+        const [initialContext, sounds] = await Promise.all([audioContext(), prepared]);
+        if (!isCurrent()) return;
+        const ctx = isCurrentAudioContext(initialContext) ? initialContext : await audioContext();
+        if (!isCurrent()) return;
+        const bus = ctx.createGain();
+        bus.gain.value = .75;
+        const compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.value = -12;
+        bus.connect(compressor);
+        compressor.connect(ctx.destination);
+        const stateChanged = () => {
+          if (isCurrent() && ctx.state !== 'running') recover(false);
+        };
+        const currentGraph: PlaybackGraph = { ctx, bus, compressor, sources: [], stateChanged };
+        graph = currentGraph;
+        ctx.addEventListener('statechange', stateChanged);
+        if (ctx.state !== 'running') { recover(false); return; }
+
+        const seconds = 60 / score.bpm / PPQ;
+        let startTime = ctx.currentTime + .055;
+        let startTick = tickRef.current >= length ? 0 : tickRef.current;
+        let lastAudioTime = ctx.currentTime;
+        let lastAdvance = performance.now();
+        function enqueue() {
+          currentGraph.sources = [];
+          for (const { event, sample, buffer } of sounds) {
+            const elapsed = Math.max(0, startTick - event.tick);
+            if (elapsed >= event.duration || (elapsed > 0 && event.instrument === 'drums')) continue;
+            const source = schedule(ctx, bus, buffer, sample, event.pitch,
+              startTime + Math.max(0, event.tick - startTick) * seconds,
+              (event.duration - elapsed) * seconds, event.level, elapsed * seconds);
+            if (source) currentGraph.sources.push(source);
+          }
+        }
+        enqueue();
+        setLoading(false);
+        setPlaying(true);
+        function animate(now: number) {
+          if (!isCurrent()) return;
+          const time = ctx.currentTime;
+          if (time > lastAudioTime) {
+            lastAudioTime = time;
+            lastAdvance = now;
+          }
+          // Some drivers stop advancing the audio clock without changing the context state.
+          if (ctx.state !== 'running' || now - lastAdvance > 1500) { recover(false); return; }
+          const current = startTick + Math.max(0, (time - startTime) / seconds);
+          if (current >= length) {
+            if (loop) {
+              startTime += (length - startTick) * seconds;
+              startTick = 0;
+              seek(0);
+              enqueue();
+            } else {
+              active.current = null;
+              releaseGraph('natural');
+              seek(0);
+              setPlaying(false);
+              return;
+            }
+          } else {
+            seek(current);
+          }
+          frame = requestAnimationFrame(animate);
+        }
+        frame = requestAnimationFrame(animate);
+      } catch (reason) {
+        if (!isCurrent()) return;
+        if (reason instanceof AudioOutputUnavailableError && !recoveredContext) {
+          recover(false);
+          return;
+        }
+        cancel();
+        resetAudioContext();
+        setError(reason instanceof Error ? reason.message : '无法启动音频');
+      }
+    }
+
+    const session: PlaybackSession = { cancel, recover };
+    active.current = session;
+    await start();
   }, [seek, stop]);
-  return { playing, loading, position, error, seek, stop, play };
+  return { playing, loading, position, error, seek, stop, play, outputChanged };
 }

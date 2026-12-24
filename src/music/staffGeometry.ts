@@ -60,6 +60,40 @@ export function staffDistance(from: number, to: number, key: KeySignature, instr
 
 export interface TimeAnchor { tick: number; x: number }
 
+interface PlayheadVoice { notes: ReadonlyMap<number, { x: number }>; rests: ReadonlyMap<number, number> }
+
+export function playheadAnchors(anchors: TimeAnchor[], voices: PlayheadVoice[],
+  noteStart: number, noteEnd: number): TimeAnchor[] {
+  const end = anchors[anchors.length - 1];
+  // A whole-bar rest is often drawn in the middle of its measure.
+  if (!voices.some(voice => voice.notes.size)) return [{ tick: 0, x: noteStart }, { tick: end.tick, x: noteEnd }];
+  const timedVoices = voices.filter(voice => voice.notes.size || voice.rests.size > 1);
+  let previousX = -Infinity;
+  const result = anchors.slice(0, -1).map(anchor => {
+    const heads = timedVoices.flatMap(voice => {
+      const note = voice.notes.get(anchor.tick);
+      return note ? [note.x] : [];
+    });
+    const rests = timedVoices.flatMap(voice => {
+      const rest = voice.rests.get(anchor.tick);
+      return rest === undefined ? [] : [rest];
+    });
+    // Prefer real noteheads, then rhythmic rests, over a centered whole-bar rest.
+    const positions = heads.length ? heads : rests;
+    const x = Math.max(previousX, positions.length ? positions.reduce((sum, position) => sum + position, 0) / positions.length : anchor.x);
+    previousX = x;
+    return { tick: anchor.tick, x };
+  });
+  result.push({ tick: end.tick, x: Math.max(noteEnd, previousX + 1) });
+  return result;
+}
+
+export function scoreTickPosition(tick: number, capacity: number, measures: number) {
+  const bounded = Math.max(0, Math.min(tick, capacity * measures));
+  const bar = Math.min(measures - 1, Math.floor(bounded / capacity));
+  return { bar, tick: bounded - bar * capacity };
+}
+
 // VexFlow spaces symbols by glyph size and duration. Interpolate between the
 // actual rendered note positions so dragging follows the score's rhythm.
 export function tickAtX(anchors: TimeAnchor[], x: number) {

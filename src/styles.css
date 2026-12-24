@@ -179,6 +179,10 @@ h1,h2,h3,p { margin: 0; }
 .staff-editable .staff-symbol[data-rest="false"] { cursor: grab; touch-action: none; }
 .staff-symbol.symbol-selected :is(path, ellipse, line, text):not(.symbol-hit) { fill: #2765b7; stroke: #2765b7; }
 .staff-symbol.symbol-playing :is(path, ellipse, line, text):not(.symbol-hit) { fill: #0d71cf; stroke: #0d71cf; }
+.staff-playhead { color: var(--accent); pointer-events: none; }
+.staff-playhead.paused { opacity: .6; }
+.staff-playhead line { stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.staff-playhead path { fill: currentColor; stroke: none; }
 .staff-symbol:hover :is(path, ellipse, line, text):not(.symbol-hit) { opacity: .8; }
 .staff-symbol:focus-visible { outline: none; }
 .staff-symbol:focus-visible:not(.symbol-selected) :is(path, ellipse, line, text):not(.symbol-hit) { fill: #7099d5; stroke: #7099d5; }

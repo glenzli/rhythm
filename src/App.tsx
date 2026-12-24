@@ -8,6 +8,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { message as dialogMessage } from '@tauri-apps/plugin-dialog';
 import Staff from './music/Staff';
 import { audition, usePlayback } from './music/playback';
+import { useMaterialPlayback } from './music/materialPlayback';
+import { observeAudioOutputChanges } from './music/audioOutput';
 import { midiFile, musicXml } from './music/export';
 import { importMusicXml } from './music/import';
 import {
@@ -100,8 +102,6 @@ export default function App() {
   const [recording, setRecording] = useState(false);
   const [projectEpoch, setProjectEpoch] = useState(0);
   const [menu, setMenu] = useState<'export' | 'track' | null>(null);
-  const [materialPlaying, setMaterialPlaying] = useState<string | null>(null);
-  const audioPreview = useRef<HTMLAudioElement | null>(null);
   const recordingRef = useRef<MediaRecorder | null>(null);
   const recordingPending = useRef(false);
   const projectInput = useRef<HTMLInputElement>(null);
@@ -109,17 +109,20 @@ export default function App() {
   const project = useMemo<Project>(() => ({ version: 1, score, materials, conversation, codexSession, sourceReferences }),
     [score, materials, conversation, codexSession, sourceReferences]);
   const track = getTrack(score, selection.trackId);
-  const visibleTracks = staffTracks(score, track);
+  const visibleTracks = useMemo(() => staffTracks(score, track), [score, track]);
   const canAddPianoHand = track.instrument === 'piano' && !track.pianoPair && score.tracks.length < MAX_TRACKS;
   const bassStaff = trackClef(track) === 'bass';
   const missingHand = bassStaff ? '右手' : '左手';
   const canSplitPianoNotes = canAddPianoHand && track.measures.some(events =>
     events.some(event => event.pitches.some(pitch => bassStaff ? pitch >= 60 : pitch < 60)));
-  const current: Selection = { trackId: track.id, bar: Math.min(selection.bar, barCount(score) - 1), start: selection.start };
-  if (!selectedSlot(score, current)) {
-    const contents = slots(track.measures[current.bar], barTicks(score.meter));
-    current.start = (contents.find(slot => slot.start <= current.start && current.start < slot.start + slot.duration) ?? contents[0]).start;
-  }
+  const current = useMemo<Selection>(() => {
+    const location = { trackId: track.id, bar: Math.min(selection.bar, barCount(score) - 1), start: selection.start };
+    if (!selectedSlot(score, location)) {
+      const contents = slots(track.measures[location.bar], barTicks(score.meter));
+      location.start = (contents.find(slot => slot.start <= location.start && location.start < slot.start + slot.duration) ?? contents[0]).start;
+    }
+    return location;
+  }, [score, track, selection]);
   const range = selectionRange && selectionRange.endBar < barCount(score)
     && selectionRange.trackIds.every(trackId => score.tracks.some(item => item.id === trackId)) ? selectionRange : null;
   const rangeHasNotes = range && score.tracks.some(item => item.measures.some((events, bar) => events.length > 0 && inMeasureRange(range, item.id, bar)));
@@ -127,9 +130,20 @@ export default function App() {
   const note = eventAt(score, current);
   const capacity = barTicks(score.meter);
   const totalTicks = barCount(score) * capacity;
+  const barsPerSystem = useMemo(() => track.measures.some((_, bar) =>
+    new Set(visibleTracks.flatMap(item => slots(item.measures[bar], capacity).map(slot => slot.start))).size > 8) ? 2 : 4,
+  [track, visibleTracks, capacity]);
   const playback = usePlayback();
+  const materialPlayback = useMaterialPlayback(setError);
+  const { playing: materialPlaying, stop: stopMaterial } = materialPlayback;
   const currentPlaybackBar = Math.min(barCount(score) - 1, Math.floor(playback.position / capacity));
+  const playheadTick = materialPlaying === null && (playback.playing || playback.loading || playback.position > 0)
+    ? playback.position : null;
 
+  useEffect(() => observeAudioOutputChanges(() => {
+    playback.outputChanged();
+    materialPlayback.outputChanged();
+  }), [playback.outputChanged, materialPlayback.outputChanged]);
   useEffect(() => {
     let alive = true;
     readStartupProject().then(({ workspace, recentProjects, recovery, warning }) => {
@@ -164,7 +178,6 @@ export default function App() {
   }, [persistence]);
 
   useEffect(() => () => {
-    audioPreview.current?.pause();
     const recorder = recordingRef.current;
     if (recorder) {
       recorder.onstop = null;
@@ -353,25 +366,14 @@ export default function App() {
   function toggleMute(trackId: string) {
     edit(() => updateTrack(score, trackId, item => ({ ...item, muted: !item.muted })));
   }
-  function stopMaterial() {
-    audioPreview.current?.pause();
-    audioPreview.current = null;
-    setMaterialPlaying(null);
-  }
   function playScore() {
     if (playback.playing || playback.loading) { playback.stop(); return; }
     stopMaterial();
     void playback.play(score, loop, metronome);
   }
   function playMaterial(material: Material) {
-    if (materialPlaying === material.id) { stopMaterial(); return; }
     playback.stop();
-    stopMaterial();
-    const preview = new Audio(material.dataUrl);
-    audioPreview.current = preview;
-    preview.onended = () => { if (audioPreview.current === preview) stopMaterial(); };
-    void preview.play().then(() => { if (audioPreview.current === preview) setMaterialPlaying(material.id); })
-      .catch(failure => { if (audioPreview.current === preview) stopMaterial(); setError('音频无法播放：' + message(failure)); });
+    materialPlayback.play(material);
   }
   async function ingest(files: File[]) {
     try {
@@ -836,9 +838,10 @@ export default function App() {
                   : canAddPianoHand && <button className="secondary-button" onClick={() => addOtherPianoHand()}><Plus size={13}/> 添加{missingHand}谱表</button>}
               </div>
               <Staff score={score} tracks={visibleTracks} selection={current} range={range} soundingTick={playback.playing ? playback.position : null}
+                playheadTick={playheadTick}
                 editable={mode === 'edit'} entryDuration={mode === 'edit' && noteEntry ? insertDuration : null}
                 draggedDuration={draggedDuration} onSelect={select} onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
-                barsPerSystem={track.measures.some((_, bar) => new Set(visibleTracks.flatMap(item => slots(item.measures[bar], capacity).map(slot => slot.start))).size > 8) ? 2 : 4}/>
+                barsPerSystem={barsPerSystem}/>
             </section>
           </div>
         </div>
