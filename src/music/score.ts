@@ -1,3 +1,7 @@
+import { translator, type Translate } from '../i18n';
+
+const originalLabels = translator('zh-CN');
+const englishLabels = translator('en');
 export const PPQ = 480;
 export const NOTE_GRID = PPQ / 4;
 export const MAX_BARS = 64;
@@ -64,9 +68,18 @@ export function measureRange(score: Score, anchor: Selection, end: Selection): M
   return { trackIds: score.tracks.filter(track => track.id === anchor.trackId || track.id === end.trackId).map(track => track.id),
     startBar: Math.min(anchor.bar, end.bar), endBar: Math.max(anchor.bar, end.bar) };
 }
-export function rangeLabel(score: Score, range: MeasureRange) {
-  const names = score.tracks.filter(track => range.trackIds.includes(track.id)).map(track => track.name).join('、');
-  return `${names} · 第 ${range.startBar + 1}${range.endBar === range.startBar ? '' : `–${range.endBar + 1}`} 小节`;
+export function trackLabel(track: Track, t: Translate = originalLabels) {
+  const defaultName = defaultTrackNames.get(track.name);
+  return defaultName === undefined ? track.name : t(defaultName);
+}
+export function scoreTitleLabel(title: string, t: Translate = originalLabels) {
+  return title === '未命名乐谱' || title === englishLabels('未命名乐谱') ? t('未命名乐谱') : title;
+}
+export function rangeLabel(score: Score, range: MeasureRange, t: Translate = originalLabels) {
+  const names = score.tracks.filter(track => range.trackIds.includes(track.id)).map(track => trackLabel(track, t)).join(t('、'));
+  const measures = range.endBar === range.startBar ? t('第 {n} 小节', { n: range.startBar + 1 })
+    : t('第 {start}–{end} 小节', { start: range.startBar + 1, end: range.endBar + 1 });
+  return `${names} · ${measures}`;
 }
 export function inMeasureRange(range: MeasureRange, trackId: string, bar: number) {
   return range.trackIds.includes(trackId) && bar >= range.startBar && bar <= range.endBar;
@@ -81,8 +94,8 @@ export function pitchNameForKey(pitch: number, key: KeySignature) {
   const flats = ['F', 'Bb', 'Eb', 'Gm'].includes(key) && !(key === 'Gm' && pitch % 12 === 6);
   return pitchName(pitch, flats);
 }
-export function noteLabel(track: Track, pitches: number[]) {
-  return pitches.length ? pitches.map(p => track.instrument === 'drums' ? drumNames[p] : pitchName(p)).join(' + ') : '休止符';
+export function noteLabel(track: Track, pitches: number[], t: Translate = originalLabels) {
+  return pitches.length ? pitches.map(p => track.instrument === 'drums' ? t(drumNames[p]) : pitchName(p)).join(' + ') : t('休止符');
 }
 export function pitchAllowed(instrument: Instrument, pitch: number) {
   if (!Number.isInteger(pitch)) return false;
@@ -109,15 +122,18 @@ export function staffTracks(score: Score, track: Track): Track[] {
 export function newTrack(instrument: Instrument, count: number, name = instrumentNames[instrument]): Track {
   return { id: id(), name, instrument, muted: false, measures: Array.from({ length: count }, () => []) };
 }
-export function newPianoTracks(count: number): [Track, Track] {
+const defaultTrackNames = new Map([...Object.values(instrumentNames), '钢琴右手', '钢琴左手', '主旋律', '伴奏']
+  .flatMap(name => [[name, name], [englishLabels(name), name]]));
+
+export function newPianoTracks(count: number, t: Translate = originalLabels): [Track, Track] {
   const pianoPair = id();
   return [
-    { ...newTrack('piano', count, '钢琴右手'), clef: 'treble', pianoPair },
-    { ...newTrack('piano', count, '钢琴左手'), clef: 'bass', pianoPair },
+    { ...newTrack('piano', count, t('钢琴右手')), clef: 'treble', pianoPair },
+    { ...newTrack('piano', count, t('钢琴左手')), clef: 'bass', pianoPair },
   ];
 }
-export function blankScore(): Score {
-  return { title: '未命名乐谱', composer: '', bpm: 96, meter: '4/4', key: 'C', tracks: newPianoTracks(4) };
+export function blankScore(t: Translate = originalLabels): Score {
+  return { title: t('未命名乐谱'), composer: '', bpm: 96, meter: '4/4', key: 'C', tracks: newPianoTracks(4, t) };
 }
 function sequence(notes: Array<[number | number[], number]>): NoteEvent[] {
   let start = 0;
@@ -212,7 +228,7 @@ export function updateTrack(score: Score, trackId: string, update: (track: Track
 export function getTrack(score: Score, trackId: string): Track {
   return score.tracks.find(track => track.id === trackId) ?? score.tracks[0];
 }
-export function addPianoHand(score: Score, trackId: string, splitAtMiddleC = false): Score {
+export function addPianoHand(score: Score, trackId: string, splitAtMiddleC = false, t: Translate = originalLabels): Score {
   const track = score.tracks.find(item => item.id === trackId);
   requireValid(track?.instrument === 'piano' && !track.pianoPair, '请选择单谱表钢琴音轨');
   requireValid(score.tracks.length < MAX_TRACKS, '音轨数量已达上限');
@@ -221,7 +237,7 @@ export function addPianoHand(score: Score, trackId: string, splitAtMiddleC = fal
   const otherClef = clef === 'bass' ? 'treble' : 'bass';
   const original: Track = { ...track, clef, pianoPair };
   const other: Track = {
-    ...newTrack('piano', barCount(score), otherClef === 'bass' ? '钢琴左手' : '钢琴右手'),
+    ...newTrack('piano', barCount(score), t(otherClef === 'bass' ? '钢琴左手' : '钢琴右手')),
     clef: otherClef, pianoPair,
   };
   const pair = clef === 'treble' ? [original, other] : [other, original];

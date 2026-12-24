@@ -1,5 +1,8 @@
 import { id, durations, keys, meters, newPianoTracks, NOTE_GRID, PPQ, validateScore, type Instrument, type KeySignature,
   type Meter, type NoteEvent, type Score, type Track } from './score';
+import { translator, type Translate } from '../i18n';
+
+const originalLabels = translator('zh-CN');
 
 function child(element: Element, name: string) { return Array.from(element.children).find(item => item.localName === name); }
 function text(element: Element | undefined, name: string) { return element && child(element, name)?.textContent?.trim(); }
@@ -16,13 +19,13 @@ const pitchClass: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9,
 const percussion: Record<string, number> = { F4: 36, C5: 38, G5: 42, A5: 46 };
 
 /** Imports single-staff parts and piano grand staves with one editable voice per staff. */
-export function importMusicXml(source: string): Score {
+export function importMusicXml(source: string, t: Translate = originalLabels): Score {
   requireXml(source.length <= 10_000_000, 'MusicXML 文件过大');
   const xml = new DOMParser().parseFromString(source, 'application/xml');
   const root = xml.documentElement;
   requireXml(!xml.querySelector('parsererror') && root.localName === 'score-partwise', '需要有效的 MusicXML score-partwise 文件');
   const work = child(root, 'work');
-  const title = text(work, 'work-title') || text(root, 'movement-title') || '导入乐谱';
+  const title = text(work, 'work-title') || text(root, 'movement-title') || t('导入乐谱');
   const creator = xml.querySelector('identification > creator[type="composer"]')?.textContent?.trim() ?? '';
   let meter: Meter | undefined;
   let key: KeySignature | undefined;
@@ -41,15 +44,15 @@ export function importMusicXml(source: string): Score {
     requireXml(staffNumbers.every(staff => Number.isInteger(staff) && staff >= 1 && staff <= 2), '当前版本支持最多两个钢琴谱表');
     const paired = staffNumbers.includes(2);
     requireXml(!paired || instrument === 'piano', '当前版本支持钢琴双手谱表');
-    const name = text(listPart, 'part-name') || '音轨 ' + (tracks.length + 1);
+    const name = text(listPart, 'part-name') || t('音轨 {n}', { n: tracks.length + 1 });
     const initialClef = text(child(child(measures[0] ?? part, 'attributes') ?? part, 'clef'), 'sign');
     const partTracks: Track[] = paired ? newPianoTracks(0) : [{
       id: id(), name, instrument, muted: false, measures: [],
       clef: instrument !== 'drums' && initialClef === 'F' ? 'bass' : undefined,
     }];
     if (paired) {
-      partTracks[0].name = name.slice(0, 77) + '右手';
-      partTracks[1].name = name.slice(0, 77) + '左手';
+      const hands = [t('{name}右手', { name: '' }), t('{name}左手', { name: '' })];
+      for (const [index, suffix] of hands.entries()) partTracks[index].name = name.slice(0, 80 - suffix.length) + suffix;
     }
     let divisions = 1;
     for (const measure of measures) {

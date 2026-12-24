@@ -3,6 +3,9 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { exampleScore, id, MAX_BARS, meters, validateScore, type Score } from '../music/score';
 import type { ChatTurn, CodexSession, SourceReference } from '../codex/client';
 import { importMusicXml } from '../music/import';
+import { translator, type Translate } from '../i18n';
+
+const originalLabels = translator('zh-CN');
 
 export interface Material {
   id: string;
@@ -256,21 +259,21 @@ export async function saveRecovery(workspace: ProjectWorkspace): Promise<void> {
   } finally { db.close(); }
 }
 
-function openedWorkspace(document: NativeDocument | string): ProjectWorkspace {
+function openedWorkspace(document: NativeDocument | string, t: Translate): ProjectWorkspace {
   if (typeof document === 'string') return { project: validateProject(JSON.parse(document)), file: null, dirty: true };
   if (/\.(musicxml|xml)$/i.test(document.file.path)) {
-    return { project: validateProject({ version: 1, score: importMusicXml(document.content), materials: [] }), file: null, dirty: true };
+    return { project: validateProject({ version: 1, score: importMusicXml(document.content, t), materials: [] }), file: null, dirty: true };
   }
   return { project: validateProject(JSON.parse(document.content)), file: document.file, dirty: false };
 }
 
-export async function openProjectDocument(path: string): Promise<ProjectWorkspace> {
-  return openedWorkspace(await invoke<NativeDocument>('read_project_document', { path }));
+export async function openProjectDocument(path: string, t: Translate = originalLabels): Promise<ProjectWorkspace> {
+  return openedWorkspace(await invoke<NativeDocument>('read_project_document', { path }), t);
 }
 
-export async function chooseProjectToOpen() {
+export async function chooseProjectToOpen(t: Translate = originalLabels) {
   return open({ multiple: false, directory: false, filters: [
-    { name: 'Rhythm 项目', extensions: ['rhythm', 'json'] }, { name: 'MusicXML', extensions: ['musicxml', 'xml'] },
+    { name: t('Rhythm 项目'), extensions: ['rhythm', 'json'] }, { name: 'MusicXML', extensions: ['musicxml', 'xml'] },
   ] });
 }
 
@@ -300,8 +303,8 @@ export async function recoverProjectDraft(): Promise<{ workspace: ProjectWorkspa
   }
 }
 
-export async function openRecentProject(path: string, recovery: RecoveryInfo | null) {
-  try { return await openedWithRecovery(await openProjectDocument(path), recovery); }
+export async function openRecentProject(path: string, recovery: RecoveryInfo | null, t: Translate = originalLabels) {
+  try { return await openedWithRecovery(await openProjectDocument(path, t), recovery); }
   catch (error) {
     if (recovery?.file?.path !== path) throw error;
     const result = await recoverProjectDraft();
@@ -310,13 +313,13 @@ export async function openRecentProject(path: string, recovery: RecoveryInfo | n
   }
 }
 
-export async function readStartupProject(): Promise<WelcomeState & { workspace: ProjectWorkspace | null }> {
+export async function readStartupProject(t: Translate = originalLabels): Promise<WelcomeState & { workspace: ProjectWorkspace | null }> {
   const welcome = await readWelcomeState();
   if (!isTauri()) return { ...welcome, workspace: null };
   try {
     const document = await invoke<NativeDocument | string | null>('read_launch_project');
     if (document === null) return { ...welcome, workspace: null };
-    const opened = openedWorkspace(document);
+    const opened = openedWorkspace(document, t);
     // An explicit launch of another file must not discard an existing dirty
     // local draft. Offer both documents on the welcome screen in that case.
     if (opened.file && welcome.recovery?.dirty && welcome.recovery.file?.path !== opened.file.path) {
@@ -382,8 +385,8 @@ export function writeProjectFile(path: string, project: Project, expected?: stri
   return writeDocument(path, encodeProject(project), expected);
 }
 
-export function chooseProjectSavePath(title: string, file: ProjectFile | null) {
-  return save({ defaultPath: file?.path ?? safeName(title) + '.rhythm', filters: [{ name: 'Rhythm 项目', extensions: ['rhythm'] }] });
+export function chooseProjectSavePath(title: string, file: ProjectFile | null, t: Translate = originalLabels) {
+  return save({ defaultPath: file?.path ?? safeName(title) + '.rhythm', filters: [{ name: t('Rhythm 项目'), extensions: ['rhythm'] }] });
 }
 
 export async function saveFile(title: string, extension: string, mime: string, content: string | Uint8Array) {

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { Activity, ArrowUp, AtSign, Check, ChevronDown, FileAudio, FileMusic, History, Loader2, MessageCircle, Mic,
   Plus, RefreshCw, Square, Target, X } from 'lucide-react';
-import { applyProposal, barCount, getTrack, id, rangeLabel, type MeasureRange, type Score, type Selection, type ScoreProposal } from '../music/score';
+import { applyProposal, barCount, getTrack, id, rangeLabel, trackLabel, type MeasureRange, type Score, type Selection, type ScoreProposal } from '../music/score';
 import { newCodexSession, type Material } from '../project/storage';
+import { quantity } from '../i18n';
+import { usePreferences } from '../preferences';
 import { askCodex, desktop, modelCatalog, onCodexProgress, stopCodex, recoveryHistory, mergeSourceReferences,
   type CodexModel, type ChatTurn, type CodexToolActivity, type CodexSession, type SessionContinuity, type SourceReference } from '../codex/client';
 
@@ -38,6 +40,7 @@ function reason(error: unknown) { return error instanceof Error ? error.message 
 const sessionLabels: Record<SessionContinuity, string> = { started: '新会话', continued: '续接会话', restored: '从项目恢复会话' };
 
 export default function CodexDock(props: Props) {
+  const { language, t } = usePreferences();
   const { score, selection, range, materials, attached, turns, setTurns, session, sourceReferences } = props;
   const [tab, setTab] = useState<Tab>('history');
   const [draft, setDraft] = useState('');
@@ -58,8 +61,9 @@ export default function CodexDock(props: Props) {
   const attachedMaterials = materials.filter(material => attached.includes(material.id));
   const wholeScore = scope === 'score';
   const editRange = wholeScore ? undefined : range ?? undefined;
-  const target = wholeScore ? '整份乐谱' : editRange ? rangeLabel(score, editRange)
-    : getTrack(score, selection.trackId).name + ' · 第 ' + (selection.bar + 1) + ' 小节';
+  const target = wholeScore ? t('整份乐谱') : editRange ? rangeLabel(score, editRange, t)
+    : trackLabel(getTrack(score, selection.trackId), t) + ' · ' + t('第 {n} 小节', { n: selection.bar + 1 });
+  const runningTool = activeTools.find(activity => activity.status === 'running');
   const connect = useCallback(async () => {
     if (!desktop) return;
     setConnection('checking');
@@ -94,7 +98,7 @@ export default function CodexDock(props: Props) {
           ? previous.map(item => item.toolId === toolId ? activity : item) : [...previous, activity];
         toolTrace.current = next;
         setActiveTools(next);
-        setPhase(status === 'running' ? `正在${label}` : 'Codex 正在根据分析结果继续工作');
+        setPhase('Codex 正在根据分析结果继续工作');
       }
     });
     return () => { void clean.then(unlisten => unlisten()); };
@@ -131,6 +135,7 @@ export default function CodexDock(props: Props) {
         model, effort: effort || currentModel?.defaultReasoningEffort || 'medium', message,
         context: {
           score,
+          interfaceLanguage: language,
           target: wholeScore ? { scope: 'score' } : editRange ? { scope: 'range', ...editRange }
             : { scope: 'auto', trackId: selection.trackId, bar: selection.bar, start: selection.start },
           previousDraftProposal: previousProposal ?? null,
@@ -181,17 +186,17 @@ export default function CodexDock(props: Props) {
     } catch (error) { setApplyError(reason(error)); }
   }
 
-  return <aside className="right-dock" aria-label="Codex 会话">
-    <header className="dock-header"><span className="dock-title"><MessageCircle size={18} /> 会话</span>
+  return <aside className="right-dock" aria-label={t('Codex 会话')}>
+    <header className="dock-header"><span className="dock-title"><MessageCircle size={18} /> {t('会话')}</span>
       <div className="dock-actions">
-        <span className={'connection-dot ' + connection} title={connection === 'ready' ? 'Codex 已连接' : 'Codex 连接状态'} />
-        <button className="icon-button" aria-label="刷新 Codex 连接" title="刷新 Codex 连接" disabled={!desktop || connection === 'checking'} onClick={() => void connect()}><RefreshCw size={15}/></button>
-        <button className="icon-button" disabled={!!requestId || !turns.length} title="新会话" aria-label="新会话" onClick={() => { setTurns([]); props.setSession(newCodexSession()); }}><Plus size={18}/></button>
+        <span className={'connection-dot ' + connection} title={connection === 'ready' ? t('Codex 已连接') : t('Codex 连接状态')} />
+        <button className="icon-button" aria-label={t('刷新 Codex 连接')} title={t('刷新 Codex 连接')} disabled={!desktop || connection === 'checking'} onClick={() => void connect()}><RefreshCw size={15}/></button>
+        <button className="icon-button" disabled={!!requestId || !turns.length} title={t('新会话')} aria-label={t('新会话')} onClick={() => { setTurns([]); props.setSession(newCodexSession()); }}><Plus size={18}/></button>
       </div>
     </header>
-    <nav className="dock-tabs" aria-label="会话工作区">
+    <nav className="dock-tabs" aria-label={t('会话工作区')}>
       {tabs.map(({ id: key, Icon, label }) => <button key={key} type="button" className={tab === key ? 'active' : ''}
-        aria-pressed={tab === key} onClick={() => setTab(key)}><Icon size={18}/><span>{label}</span></button>)}
+        aria-pressed={tab === key} onClick={() => setTab(key)}><Icon size={18}/><span>{t(label)}</span></button>)}
     </nav>
     <div className="dock-body" ref={history}>
       {tab === 'selection' && props.selectionPanel}
@@ -200,34 +205,34 @@ export default function CodexDock(props: Props) {
       {tab === 'history' && <>
         {turns.length === 0 && <div className="chat-empty">
           <div className="assistant-icon"><MusicMark /></div>
-          <h2>和 Codex 一起写音乐</h2>
-          <p>选中乐句或小节，聊聊你想怎么修改。</p>
+          <h2>{t('和 Codex 一起写音乐')}</h2>
+          <p>{t('选中乐句或小节，聊聊你想怎么修改。')}</p>
           <div className="prompt-suggestions">
-            {['把当前乐句变得更轻快', '为这段旋律写一个新的结尾', '分析这首乐曲的旋律结构'].map(prompt =>
-              <button key={prompt} onClick={() => setDraft(prompt)}>{prompt}<ChevronDown size={13} className="suggest-arrow"/></button>)}
+            {['把当前乐句变得更轻快', '调整这段旋律的结尾', '分析这首乐曲的旋律结构'].map(prompt =>
+              <button key={prompt} onClick={() => setDraft(t(prompt))}>{t(prompt)}<ChevronDown size={13} className="suggest-arrow"/></button>)}
           </div>
         </div>}
         {turns.map(turn => <article className="chat-turn" key={turn.id}>
-          <div className="message-label">你 <span>{turn.target}</span></div>
+          <div className="message-label">{t('你')} <span>{t(turn.target)}</span></div>
           <div className="user-message">{turn.user}</div>
           {(turn.reply || turn.error || turn.id === requestId) && <div className="assistant-message">
-            <div className="message-label">Codex {turn.sessionState && <span>{sessionLabels[turn.sessionState]}</span>}</div>
+            <div className="message-label">Codex {turn.sessionState && <span>{t(sessionLabels[turn.sessionState])}</span>}</div>
             <ToolTrace activities={turn.id === requestId ? activeTools : turn.tools ?? []} running={turn.id === requestId}/>
             {turn.reply && <p>{turn.reply}</p>}
-            {turn.id === requestId && <div className="thinking"><Loader2 className="spin" size={14}/>{phase}</div>}
-            {turn.error && <div className="error-text" role="alert">{turn.error}</div>}
+            {turn.id === requestId && <div className="thinking"><Loader2 className="spin" size={14}/>{runningTool ? t('调用工具：{name}', { name: t(runningTool.label) }) : t(phase)}</div>}
+            {turn.error && <div className="error-text" role="alert">{t(turn.error)}</div>}
             {turn.proposal && <div className="proposal">
-              <div className="proposal-title"><FileMusic size={15}/> 乐谱修改方案</div>
-              <p>{[turn.proposal.measures.length ? turn.proposal.measures.length + ' 个小节修改' : '',
-                turn.proposal.appendBars ? '新增 ' + turn.proposal.appendBars + ' 小节' : '',
+              <div className="proposal-title"><FileMusic size={15}/> {t('乐谱修改方案')}</div>
+              <p>{[turn.proposal.measures.length ? quantity(language, turn.proposal.measures.length, '个小节修改', 'measure edited', 'measures edited') : '',
+                turn.proposal.appendBars ? t('新增 {measures}', { measures: quantity(language, turn.proposal.appendBars, '小节', 'measure') }) : '',
                 turn.proposal.bpm !== null ? turn.proposal.bpm + ' BPM' : '',
-                turn.proposal.meter || '', turn.proposal.key ? '调号 ' + turn.proposal.key : '',
-                turn.proposal.title !== null ? '更新标题' : ''].filter(Boolean).join(' · ') || '乐谱调整'}</p>
-              {turn.status === 'applied' ? <span className="applied"><Check size={14}/> 已应用修改</span>
-                : turn.status === 'discarded' ? <span className="muted">已舍弃</span>
+                turn.proposal.meter || '', turn.proposal.key ? t('调号 {key}', { key: turn.proposal.key }) : '',
+                turn.proposal.title !== null ? t('更新标题') : ''].filter(Boolean).join(' · ') || t('乐谱调整')}</p>
+              {turn.status === 'applied' ? <span className="applied"><Check size={14}/> {t('已应用修改')}</span>
+                : turn.status === 'discarded' ? <span className="muted">{t('已舍弃')}</span>
                 : <div className="proposal-actions">
-                  <button className="primary-button" onClick={() => apply(turn)}>应用修改</button>
-                  <button className="secondary-button" onClick={() => setTurns(previous => previous.map(item => item.id === turn.id ? { ...item, status: 'discarded' } : item))}>舍弃</button>
+                  <button className="primary-button" onClick={() => apply(turn)}>{t('应用修改')}</button>
+                  <button className="secondary-button" onClick={() => setTurns(previous => previous.map(item => item.id === turn.id ? { ...item, status: 'discarded' } : item))}>{t('舍弃')}</button>
                 </div>}
             </div>}
           </div>}
@@ -235,70 +240,71 @@ export default function CodexDock(props: Props) {
       </>}
     </div>
     <div className="composer-area">
-      {applyError && <div className="composer-notice error-text">{applyError}</div>}
+      {applyError && <div className="composer-notice error-text">{t(applyError)}</div>}
       {connection !== 'ready' && <div className="composer-notice" role="status">
-        {connection === 'checking' ? '正在读取本机 Codex 模型目录…' : desktop ? connectionError || 'Codex 尚未连接' : '桌面应用中连接本机 Codex'}
+        {connection === 'checking' ? t('正在读取本机 Codex 模型目录…') : desktop ? t(connectionError || 'Codex 尚未连接') : t('桌面应用中连接本机 Codex')}
       </div>}
       <form className="composer" onSubmit={submit}>
         {materials.length > 0 && <div className="composer-attachments">
           {attachedMaterials.map(material => <div key={material.id} className="attachment-chip"><FileAudio size={15}/>
-            <span>{material.name}</span><button type="button" className="icon-button" aria-label={'移除附件 ' + material.name}
+            <span>{material.name}</span><button type="button" className="icon-button" aria-label={t('移除附件 {name}', { name: material.name })}
               onClick={() => props.onToggleAttachment(material.id)}><X size={13}/></button></div>)}
           <small>
             {currentModel?.inputModalities?.includes('audio')
-              ? attachedMaterials.length ? '优先参考选中素材，按需分析原音频。' : '项目素材可按需参考。'
-              : '当前模型可按需读取数值声学证据。'}
+              ? attachedMaterials.length ? t('优先参考选中素材，按需分析原音频。') : t('项目素材可按需参考。')
+              : t('当前模型可按需读取数值声学证据。')}
           </small>
         </div>}
         <div className="composer-context">
           <div className="scope-picker"><AtSign size={15}/>
-            <select aria-label="会话目标" value={scope} onChange={event => setScope(event.target.value as typeof scope)}>
-              <option value="selection">自动</option><option value="score">整份乐谱</option>
+            <select aria-label={t('会话目标')} value={scope} onChange={event => setScope(event.target.value as typeof scope)}>
+              <option value="selection">{t('自动')}</option><option value="score">{t('整份乐谱')}</option>
             </select>
           </div>
           <span>{target}</span>
         </div>
-        <textarea value={draft} onChange={event => setDraft(event.target.value)} placeholder="让 Codex 帮你创作或修改乐谱..."
-          aria-label="Codex 消息" rows={3} onKeyDown={event => {
+        <textarea value={draft} onChange={event => setDraft(event.target.value)} placeholder={t('让 Codex 帮你识谱或修改乐谱…')}
+          aria-label={t('Codex 消息')} rows={3} onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
               event.currentTarget.form?.requestSubmit();
             }
           }}/>
         <div className="composer-footer">
-          <button type="button" className="icon-button" title="添加音频素材" aria-label="添加音频素材" onClick={props.onAttach}><Plus size={21}/></button>
-          <button type="button" className={'icon-button ' + (props.recording ? 'recording' : '')} title={props.recording ? '停止录音' : '录音'}
-            aria-label={props.recording ? '停止录音' : '录音'} onClick={props.onRecord}>{props.recording ? <Square size={15}/> : <Mic size={17}/>}</button>
+          <button type="button" className="icon-button" title={t('添加音频素材')} aria-label={t('添加音频素材')} onClick={props.onAttach}><Plus size={21}/></button>
+          <button type="button" className={'icon-button ' + (props.recording ? 'recording' : '')} title={props.recording ? t('停止录音') : t('录音')}
+            aria-label={props.recording ? t('停止录音') : t('录音')} onClick={props.onRecord}>{props.recording ? <Square size={15}/> : <Mic size={17}/>}</button>
           <div className="model-picker">
             {catalog.length ? <>
-              <select aria-label="Codex 模型" value={model} disabled={!!requestId} onChange={event => {
+              <select aria-label={t('Codex 模型')} value={model} disabled={!!requestId} onChange={event => {
                 setModel(event.target.value);
                 setEffort(catalog.find(item => item.model === event.target.value)?.defaultReasoningEffort ?? 'medium');
               }}>{catalog.map(item => <option key={item.id} value={item.model}>{item.displayName || item.model}</option>)}</select>
-              {!!currentModel?.supportedReasoningEfforts?.length && <select aria-label="推理强度" value={effort} disabled={!!requestId}
+              {!!currentModel?.supportedReasoningEfforts?.length && <select aria-label={t('推理强度')} value={effort} disabled={!!requestId}
                 onChange={event => setEffort(event.target.value)}>
                 {currentModel.supportedReasoningEfforts.map(item => <option key={item.reasoningEffort} value={item.reasoningEffort}>{item.reasoningEffort}</option>)}</select>}
             </> : <span>Codex <ChevronDown size={14}/></span>}
           </div>
-          {requestId ? <button type="button" className="send-button" aria-label="停止会话" onClick={() => void stopCodex(requestId)}><Square size={15} fill="currentColor"/></button>
-            : <button type="submit" className="send-button" disabled={connection !== 'ready' || !draft.trim()} aria-label="发送给 Codex"><ArrowUp size={20}/></button>}
+          {requestId ? <button type="button" className="send-button" aria-label={t('停止会话')} onClick={() => void stopCodex(requestId)}><Square size={15} fill="currentColor"/></button>
+            : <button type="submit" className="send-button" disabled={connection !== 'ready' || !draft.trim()} aria-label={t('发送给 Codex')}><ArrowUp size={20}/></button>}
         </div>
       </form>
-      <div className="context-footer">{barCount(score)} 小节 · {score.tracks.length} 音轨</div>
+      <div className="context-footer">{quantity(language, barCount(score), '小节', 'measure')} · {quantity(language, score.tracks.length, '音轨', 'track')}</div>
     </div>
   </aside>;
 }
 function MusicMark() { return <img src="/icon.png" alt="" width={38} height={38}/>; }
 
 function ToolTrace({ activities, running }: { activities: CodexToolActivity[]; running: boolean }) {
+  const { t } = usePreferences();
   if (!activities.length) return null;
   const completed = activities.filter(activity => activity.status === 'completed').length;
   return <details className="tool-trace" open={running || undefined}>
-    <summary><Activity size={14}/><span>声学分析</span><small>{completed}/{activities.length} 次工具调用</small><ChevronDown size={13}/></summary>
+    <summary><Activity size={14}/><span>{t('声学分析')}</span><small>{t('{completed}/{total} 次工具调用', { completed, total: activities.length })}</small><ChevronDown size={13}/></summary>
     <ul>{activities.map(item => <li key={item.toolId}>
       <span className={'tool-status ' + item.status}>{item.status === 'running' ? <Loader2 size={13} className="spin"/>
         : item.status === 'completed' ? <Check size={13}/> : <X size={13}/>}</span>
-      <div><strong>{item.label}</strong>{item.summary && <small>{item.summary}</small>}</div>
+      <div><strong>{t(item.label)}</strong>{item.summary && <small>{t(item.summary)}</small>}</div>
     </li>)}</ul>
   </details>;
 }

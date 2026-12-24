@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent, type KeyboardEvent, type DragEvent } from 'react';
+import type { Translate } from '../i18n';
+import { usePreferences } from '../preferences';
 import { eventAt, getTrack, insertPitchAt, replacePitchAt, restReplacementDuration, selectedSlot, durationLabel, moveEvent, noteLabel, PPQ, trackClef, type NoteEvent, type Score, type Selection, type Track } from './score';
 import { pitchAfterStaffMove, pitchAtStaffPosition, staffDistance, staffPositionOfPitch, tickAtX, xAtTick, type TimeAnchor } from './staffGeometry';
 
@@ -123,13 +125,14 @@ function sameEdit(a: Selection, aPitches: number[], b: Selection, bPitches: numb
     && aPitches.length === bPitches.length && aPitches.every((pitch, index) => pitch === bPitches[index]);
 }
 
-function locationLabel(selection: Selection, meter: Score['meter']) {
+function locationLabel(selection: Selection, meter: Score['meter'], t: Translate) {
   const denominator = Number(meter.split('/')[1]);
   const beat = 1 + selection.start / (PPQ * 4 / denominator);
-  return `第 ${selection.bar + 1} 小节 · ${beat} 拍`;
+  return t('第 {n} 小节', { n: selection.bar + 1 }) + ' · ' + t('{n} 拍', { n: beat });
 }
 
 export function useStaffInteraction({ score, tracks, editable, entryDuration, draggedDuration, layouts, onSelect, onSelectRange, onMove, onInsert }: Options) {
+  const { t } = usePreferences();
   const root = useRef<HTMLDivElement>(null);
   const session = useRef<DragSession | null>(null);
   const hover = useRef<StaffPreview | null>(null);
@@ -240,7 +243,8 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
       destination, axis: 'entry', pitches, duration: actualDuration, requestedDuration: duration, replace: replacing,
       x: measure.rests.get(destination.start) ?? xAtTick(measure.anchors, destination.start), ys: [measure.bottomLine - position * measure.stepHeight],
       topLine: measure.topLine, bottomLine: measure.bottomLine, stepHeight: measure.stepHeight,
-      label: error ?? `${noteLabel(track, pitches)} · ${durationLabel(actualDuration)}${replacingRest ? ' · 替换休止符' : ` · ${locationLabel(destination, score.meter)}`}`,
+      label: error ? t(error) : [noteLabel(track, pitches, t), t(durationLabel(actualDuration)),
+        replacingRest ? t('替换休止符') : locationLabel(destination, score.meter, t)].join(' · '),
       error,
     };
     setPreview(hover.current);
@@ -345,9 +349,9 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
     }
-    const label = error ?? (drag.axis === 'pitch'
-      ? noteLabel(track, [pitches[drag.pitchIndex]])
-      : locationLabel(destination, score.meter));
+    const label = error ? t(error) : (drag.axis === 'pitch'
+      ? noteLabel(track, [pitches[drag.pitchIndex]], t)
+      : locationLabel(destination, score.meter, t));
     drag.preview = {
       source: drag.origin, destination, axis: drag.axis, x, ys, pitches, duration: drag.note.duration,
       topLine: measure.topLine, bottomLine: measure.bottomLine, stepHeight: measure.stepHeight, label, error,

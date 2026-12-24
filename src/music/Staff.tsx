@@ -3,6 +3,7 @@ import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, Stav
 import { barTicks, durations, inMeasureRange, NOTE_GRID, noteLabel, pianoHand, slots, trackClef, type MeasureRange, type Score, type Selection, type Track } from './score';
 import { notationKey, playheadAnchors, scoreTickPosition, xAtTick } from './staffGeometry';
 import { measureLayoutKey, useStaffInteraction, type StaffPreview, type StaffMeasureLayout } from './useStaffInteraction';
+import { usePreferences } from '../preferences';
 
 const WIDTH = 776;
 const HEIGHT = 136;
@@ -57,7 +58,7 @@ function NotePreview({ preview, instrument, height }: { preview: StaffPreview; i
       ? <path key={index} d={`M${x - 4} ${y - 3.5}l8 7m0 -7l-8 7`} fill="none" stroke="currentColor" strokeWidth="1.6"/>
       : <ellipse key={index} cx={x} cy={y} rx={duration === 1920 ? 6.5 : 5.5} ry={3.6}
         transform={duration === 1920 ? undefined : `rotate(-21 ${x} ${y})`}
-        fill={duration >= 960 ? 'white' : 'currentColor'} stroke="currentColor" strokeWidth="1.3"/>)}
+        fill={duration >= 960 ? 'var(--paper)' : 'currentColor'} stroke="currentColor" strokeWidth="1.3"/>)}
     {[1440, 720, 360].includes(duration) && ys.map((y, index) => <circle key={index}
       cx={x + 10} cy={(bottomLine - y) % spacing === 0 ? y - stepHeight : y} r={1.5} fill="currentColor"/>)}
     <text className="staff-preview-label" x={labelX} y={labelY} textAnchor="middle">{preview.label}</text>
@@ -72,6 +73,7 @@ interface SystemProps extends Pick<Props, 'score' | 'tracks' | 'selection' | 'ra
 }
 
 const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range, soundingTick, editable, entryDuration, first, count, layouts, preview }: SystemProps) {
+  const { t } = usePreferences();
   const root = useRef<HTMLDivElement>(null);
   const dragSource = preview?.source;
   const capacity = barTicks(score.meter);
@@ -84,10 +86,11 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
     const renderer = new Renderer(container, Renderer.Backends.SVG);
     renderer.resize(WIDTH, height);
     const context = renderer.getContext();
+    context.setFillStyle('var(--score-ink)').setStrokeStyle('var(--score-ink)').setBackgroundFillStyle('var(--paper)');
     const svg = container.querySelector('svg');
     if (!svg) return;
     svg.setAttribute('viewBox', `0 0 ${WIDTH} ${height}`);
-    svg.setAttribute('aria-label', `第 ${first + 1} 至 ${first + count} 小节`);
+    svg.setAttribute('aria-label', t('第 {start} 至 {end} 小节', { start: first + 1, end: first + count }));
     svg.style.width = '100%';
     svg.style.height = 'auto';
     const [numBeats, beatValue] = score.meter.split('/').map(Number);
@@ -192,7 +195,9 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
           group?.setAttribute('class', (group.getAttribute('class') || '') + ' staff-symbol');
           group?.setAttribute('role', 'button');
           group?.setAttribute('tabindex', '0');
-          group?.setAttribute('aria-label', `${hand ? hand + '，' : ''}第 ${bar + 1} 小节，${noteLabel(track, slot.pitches)}，${durations.find(value => value.ticks === slot.duration)?.label}`);
+          const description = [hand ? t(hand) : undefined, t('第 {n} 小节', { n: bar + 1 }),
+            noteLabel(track, slot.pitches, t), t(durations.find(value => value.ticks === slot.duration)?.label ?? '时值')];
+          group?.setAttribute('aria-label', description.filter(Boolean).join(t('，')));
           // Keep the note's click target usable even for a tiny notehead.
           if (group) {
             const target = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
@@ -228,7 +233,7 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
         if (layouts.get(bar) === geometry) layouts.delete(bar);
       }
     };
-  }, [score.key, score.meter, upperTrack, lowerTrack, height, first, count, capacity, layouts]);
+  }, [score.key, score.meter, upperTrack, lowerTrack, height, first, count, capacity, layouts, t]);
 
   useEffect(() => {
     const container = root.current;
@@ -243,13 +248,13 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
       element.classList.toggle('symbol-drag-origin', !!dragSource && dragSource.trackId === element.dataset.trackId
         && dragSource.bar === bar && dragSource.start === start);
       if (element.classList.contains('staff-symbol')) {
-        if (editable && entryDuration !== null) element.setAttribute('aria-description', '点击谱面写入当前时值的音符');
-        else if (editable && element.dataset.rest === 'false') element.setAttribute('aria-description', 'R 转为休止符，上下拖动调整音高，左右拖动调整拍位，Shift 点击扩展选区');
-        else if (editable) element.setAttribute('aria-description', 'R 转为同时值音符，也可拖入音符替换休止符，拖动空白处选择小节');
+        if (editable && entryDuration !== null) element.setAttribute('aria-description', t('点击谱面写入当前时值的音符'));
+        else if (editable && element.dataset.rest === 'false') element.setAttribute('aria-description', t('R 转为休止符，上下拖动调整音高，左右拖动调整拍位，Shift 点击扩展选区'));
+        else if (editable) element.setAttribute('aria-description', t('R 转为同时值音符，也可拖入音符替换休止符，拖动空白处选择小节'));
         else element.removeAttribute('aria-description');
       }
     }
-  }, [selection, range, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration]);
+  }, [selection, range, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration, t]);
 
   useEffect(() => {
     const container = root.current;
@@ -263,7 +268,7 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
       element.classList.toggle('bar-playing', playing && element.classList.contains('bar-area'));
       element.classList.toggle('symbol-playing', notePlaying);
     }
-  }, [soundingTick, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count]);
+  }, [soundingTick, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, t]);
 
   return <div className="staff-system">
     <div className="staff-render" ref={root}/>
@@ -318,6 +323,7 @@ function followPlayhead(svg: SVGSVGElement, x: number, followSystem: boolean) {
 }
 
 export default function Staff(props: Props) {
+  const { language } = usePreferences();
   const layouts = useRef(new Map<string, StaffMeasureLayout>());
   const playhead = useRef<Playhead | null>(null);
   const wasPlaying = useRef(false);
@@ -352,7 +358,7 @@ export default function Staff(props: Props) {
     cursor.line.setAttribute('y2', String(bottom - top));
     followPlayhead(upper.svg, x, nextSystem || (playing && !wasPlaying.current));
     wasPlaying.current = playing;
-  }, [props.playheadTick, playing, props.tracks, props.score.key, props.score.meter, props.barsPerSystem, capacity]);
+  }, [props.playheadTick, playing, props.tracks, props.score.key, props.score.meter, props.barsPerSystem, capacity, language]);
 
   useEffect(() => () => { playhead.current?.group.remove(); }, []);
 
