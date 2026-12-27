@@ -49,7 +49,7 @@ Codex 使用本机已登录的 App Server，通过 Rhythm 提供的工具读取�
 
 从 [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest) 下载适用于 Apple 芯片的 DMG，打开后将 Rhythm 拖入「应用程序」。首版未经过 Apple 公证。
 
-从源码运行需要 Node.js 22.12 或更新版本、稳定版 Rust 和 Xcode Command Line Tools。
+从源码运行需要 Node.js 22.12 或更新版本、稳定版 Rust 和对应平台的 Tauri 开发依赖。以下流程已在 macOS 验证，macOS 还需要 Xcode Command Line Tools。
 
 ```sh
 git clone https://github.com/glenzli/rhythm.git
@@ -60,7 +60,7 @@ npm run desktop
 
 AI 会话需要本机已登录、支持动态声学工具的 Codex CLI。Rhythm 在账号目录提供 GPT-6.3 Astra 时会优先选择它。可用 `RHYTHM_CODEX_BIN` 指定 CLI 的绝对路径。
 
-- `npm run desktop:build` 构建 macOS 应用包。
+- `npm run desktop:build` 构建当前平台的桌面应用包。当前公开安装包为 macOS 版。
 - `npm run dev` 打开浏览器预览，可编辑和试听乐谱。
 - `npm test`、`npm run build` 和 `cargo test --manifest-path src-tauri/Cargo.toml` 分别检查前端逻辑、前端构建和原生代码。
 - WebM 或 Ogg 的 Opus 音频可借助本机 FFmpeg 解码。

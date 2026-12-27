@@ -49,7 +49,7 @@ Each score supports up to 64 measures and 12 tracks. MusicXML exchange supports 
 
 Download the Apple silicon DMG from [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest). Open the disk image and drag Rhythm into Applications. The first release has no Apple notarization.
 
-To run from source, install Node.js 22.12 or newer, stable Rust, and Xcode Command Line Tools.
+To run from source, install Node.js 22.12 or newer, stable Rust, and the Tauri development prerequisites for your platform. The steps below have been validated on macOS, which also requires Xcode Command Line Tools.
 
 ```sh
 git clone https://github.com/glenzli/rhythm.git
@@ -60,7 +60,7 @@ npm run desktop
 
 AI conversations require a locally authenticated Codex CLI that supports dynamic acoustic tools. Rhythm prefers GPT-6.3 Astra when it is available in the account’s catalog. Set `RHYTHM_CODEX_BIN` to override the executable path.
 
-- `npm run desktop:build` builds the macOS application bundle.
+- `npm run desktop:build` builds the desktop application bundle for the current platform. The available public installer is for macOS.
 - `npm run dev` starts the browser preview for editing and playback.
 - `npm test`, `npm run build`, and `cargo test --manifest-path src-tauri/Cargo.toml` check the front-end logic, front-end build, and native code.
 - A local FFmpeg installation can decode Opus audio in WebM or Ogg recordings.
