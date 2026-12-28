@@ -9,6 +9,7 @@ use std::{
 use tauri::ipc::{InvokeBody, Request};
 
 const MAX_DOCUMENT: u64 = 200 * 1024 * 1024;
+const MAX_MIDI_BYTES: u64 = 8 * 1024 * 1024;
 const CHANGED: &str = "原项目文件已在外部更改或移动，请另存为项目文件";
 
 #[derive(Clone, Debug, Serialize)]
@@ -54,23 +55,38 @@ fn read_document(path: &Path) -> Result<OpenedDocument, String> {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "rhythm" | "json" | "musicxml" | "xml") {
-        return Err("请选择 Rhythm 或 MusicXML 项目文件".into());
+    let midi = matches!(extension.as_str(), "mid" | "midi");
+    if !midi && !matches!(extension.as_str(), "rhythm" | "json" | "musicxml" | "xml") {
+        return Err("请选择 Rhythm、MusicXML 或 MIDI 文件".into());
     }
     let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if metadata.len() > MAX_DOCUMENT {
-        return Err("项目文件过大".into());
+    let limit = if midi { MAX_MIDI_BYTES } else { MAX_DOCUMENT };
+    let oversized = if midi {
+        "MIDI 文件过大"
+    } else {
+        "项目文件过大"
+    };
+    if metadata.len() > limit {
+        return Err(oversized.into());
     }
     let initial_revision = revision(&metadata)?;
-    let mut content = String::with_capacity(metadata.len() as usize);
-    (&mut file)
-        .take(MAX_DOCUMENT + 1)
-        .read_to_string(&mut content)
-        .map_err(|e| e.to_string())?;
-    if content.len() as u64 > MAX_DOCUMENT {
-        return Err("项目文件过大".into());
-    }
+    let mut input = (&mut file).take(limit + 1);
+    let content = if midi {
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > limit {
+            return Err(oversized.into());
+        }
+        STANDARD.encode(bytes)
+    } else {
+        let mut text = String::with_capacity(metadata.len() as usize);
+        input.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        if text.len() as u64 > limit {
+            return Err(oversized.into());
+        }
+        text
+    };
     if revision(&file.metadata().map_err(|e| e.to_string())?)? != initial_revision
         || file_revision(&path)? != initial_revision
     {
@@ -169,6 +185,30 @@ pub async fn write_document(request: Request<'_>) -> Result<ProjectFile, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_binary_midi_without_converting_to_utf8() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("示例.MIDI");
+        let bytes =
+            b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0MTrk\x00\x00\x00\x04\x00\xff\x2f\x00";
+        fs::write(&path, bytes).unwrap();
+        let opened = read_document(&path).unwrap();
+        assert_eq!(STANDARD.decode(opened.content).unwrap(), bytes);
+        assert_eq!(opened.file.revision, file_revision(&path).unwrap());
+        assert_eq!(
+            opened.file.path,
+            path.canonicalize().unwrap().to_str().unwrap()
+        );
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_MIDI_BYTES + 1)
+            .unwrap();
+        assert!(matches!(read_document(&path), Err(detail) if detail == "MIDI 文件过大"));
+    }
 
     #[test]
     fn raw_project_buffer_is_accepted_by_the_native_ipc_handler() {

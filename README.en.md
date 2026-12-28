@@ -14,10 +14,10 @@ Rhythm is a local-first sheet music editor. Start with your own recording, a dem
 
 ## From recording to editable score
 
-1. Create a score or open a `.rhythm` or MusicXML file.
+1. Create a score or open a `.rhythm`, MusicXML, or MIDI file.
 2. Import or record audio in the left panel. Imported files are attached to the conversation.
 3. Tell Codex what to transcribe. For example, ask it to transcribe the first four measures, separate the right-hand melody and left-hand bass, and compare the draft with the recording before proposing edits.
-4. Review the acoustic analysis and apply the proposal. Adjust pitches, timing, and rests on the staff, then play the score back to check it.
+4. Audition the original and the proposal from the proposal card. Apply the edits when they sound right, then adjust pitches, timing, and rests on the staff.
 
 Codex connects through a locally authenticated App Server. Rhythm gives it access to audio segments, tempo, onsets, and pitch candidates. It can compare a private draft with the recording and refine it before submitting a proposal. Later turns work from the current score and can reuse analysis of previously inspected sections.
 
@@ -26,7 +26,8 @@ Manual editing and playback work without a Codex connection. Projects and acoust
 ## Editing and playback
 
 - Edit a two-hand piano score or add nylon-string guitar and drum tracks. Edit chords and rests, drag notes to change timing or pitch, and select passages for local edits.
-- Playback uses bundled samples and a moving cursor. The transport includes looping, tempo control, track muting, and a metronome that plays along with the score.
+- Playback uses bundled samples and a moving cursor. Select measures to audition them or play them on a loop. The transport also has tempo control, track muting, and a metronome.
+- Export aligned WAV stems with an editable score for mixing in Wave.
 - Use **Settings** in the upper-right corner to switch between Simplified Chinese and English or select the system, light, or dark appearance.
 - The red circled × in the title bar closes the project and returns to Recent projects. Named projects autosave, and unsaved work can be recovered from its local draft.
 
@@ -41,9 +42,11 @@ Manual editing and playback work without a Codex connection. Projects and acoust
 
 ## Project files
 
-A `.rhythm` project is versioned JSON containing the editable score, embedded audio, conversation history, and source alignment references. Rhythm imports and exports MusicXML and exports MIDI.
+A `.rhythm` project is versioned JSON containing the editable score, embedded audio, conversation history, and source alignment references. Rhythm imports and exports MusicXML and MIDI. Save an imported score as a Rhythm project to keep editing it.
 
 Each score supports up to 64 measures and 12 tracks. MusicXML exchange supports fixed meter, key, and tempo, two-hand piano notation, and one notation voice per staff. Multiple voices, tuplets, and cross-measure ties are outside the current scope. Review fast passages and overlapping pitches against the recording, especially when transcribing a mix.
+
+MIDI import supports beat-based SMF types 0 and 1 with a fixed tempo, meter, and key signature. Notes are snapped to a sixteenth-note grid. Overlapping low and high piano notes can split into two hands at middle C. Import reports changes such as remapped sounds and simplified note lengths. The original velocities and controllers stay in the source MIDI file.
 
 ## Install or run from source
 

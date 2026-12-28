@@ -3,6 +3,7 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { exampleScore, id, MAX_BARS, meters, validateScore, type Score } from '../music/score';
 import type { ChatTurn, CodexSession, SourceReference } from '../codex/client';
 import { importMusicXml } from '../music/import';
+import { importMidi, isMidiFile, MAX_MIDI_BYTES } from '../music/midiImport';
 import { translator, type Translate } from '../i18n';
 
 const originalLabels = translator('zh-CN');
@@ -23,7 +24,7 @@ export interface Project {
   sourceReferences?: SourceReference[];
 }
 export interface ProjectFile { path: string; revision: string }
-export interface ProjectWorkspace { project: Project; file: ProjectFile | null; dirty: boolean }
+export interface ProjectWorkspace { project: Project; file: ProjectFile | null; dirty: boolean; notice?: string }
 export interface RecentProject { path: string; name: string; lastOpened: number }
 export interface RecoveryInfo { name: string; file: ProjectFile | null; dirty: boolean }
 export interface WelcomeState { recentProjects: RecentProject[]; recovery: RecoveryInfo | null; warning?: string }
@@ -259,12 +260,31 @@ export async function saveRecovery(workspace: ProjectWorkspace): Promise<void> {
   } finally { db.close(); }
 }
 
-function openedWorkspace(document: NativeDocument | string, t: Translate): ProjectWorkspace {
-  if (typeof document === 'string') return { project: validateProject(JSON.parse(document)), file: null, dirty: true };
-  if (/\.(musicxml|xml)$/i.test(document.file.path)) {
-    return { project: validateProject({ version: 1, score: importMusicXml(document.content, t), materials: [] }), file: null, dirty: true };
+function importWorkspace(name: string, content: string | Uint8Array, t: Translate, file: ProjectFile | null = null): ProjectWorkspace {
+  if (typeof content !== 'string') {
+    const { score, warnings } = importMidi(content, name, t);
+    return { project: validateProject({ version: 1, score, materials: [] }), file: null, dirty: true,
+      notice: warnings.length ? t('MIDI 已导入') + ' · ' + warnings.join(' · ') : undefined };
   }
-  return { project: validateProject(JSON.parse(document.content)), file: document.file, dirty: false };
+  if (/\.(musicxml|xml)$/i.test(name)) {
+    return { project: validateProject({ version: 1, score: importMusicXml(content, t), materials: [] }), file: null, dirty: true };
+  }
+  return { project: validateProject(JSON.parse(content)), file, dirty: file === null };
+}
+
+function openedWorkspace(document: NativeDocument | string, t: Translate): ProjectWorkspace {
+  if (typeof document === 'string') return importWorkspace('', document, t);
+  if (isMidiFile(document.file.path)) {
+    const content = Uint8Array.from(atob(document.content), character => character.charCodeAt(0));
+    return importWorkspace(document.file.path, content, t);
+  }
+  return importWorkspace(document.file.path, document.content, t, document.file);
+}
+
+export async function readBrowserProjectFile(file: File, t: Translate = originalLabels) {
+  if (!isMidiFile(file.name)) return importWorkspace(file.name, await file.text(), t);
+  if (file.size > MAX_MIDI_BYTES) throw new Error('MIDI 文件过大');
+  return importWorkspace(file.name, new Uint8Array(await file.arrayBuffer()), t);
 }
 
 export async function openProjectDocument(path: string, t: Translate = originalLabels): Promise<ProjectWorkspace> {
@@ -273,7 +293,7 @@ export async function openProjectDocument(path: string, t: Translate = originalL
 
 export async function chooseProjectToOpen(t: Translate = originalLabels) {
   return open({ multiple: false, directory: false, filters: [
-    { name: t('Rhythm 项目'), extensions: ['rhythm', 'json'] }, { name: 'MusicXML', extensions: ['musicxml', 'xml'] },
+    { name: t('Rhythm 项目、MusicXML 或 MIDI'), extensions: ['rhythm', 'json', 'musicxml', 'xml', 'mid', 'midi'] },
   ] });
 }
 
@@ -322,8 +342,9 @@ export async function readStartupProject(t: Translate = originalLabels): Promise
     const opened = openedWorkspace(document, t);
     // An explicit launch of another file must not discard an existing dirty
     // local draft. Offer both documents on the welcome screen in that case.
-    if (opened.file && welcome.recovery?.dirty && welcome.recovery.file?.path !== opened.file.path) {
-      const recentProjects = await rememberRecentProject(opened.file.path, opened.project.score.title);
+    const requestedPath = typeof document === 'string' ? undefined : document.file.path;
+    if (requestedPath && welcome.recovery?.dirty && welcome.recovery.file?.path !== requestedPath) {
+      const recentProjects = await rememberRecentProject(requestedPath, opened.project.score.title);
       return { ...welcome, recentProjects, workspace: null, warning: '有尚未保存到文件的草稿，可恢复后保存或打开最近项目。' };
     }
     const result = await openedWithRecovery(opened, welcome.recovery);

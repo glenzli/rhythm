@@ -12,7 +12,6 @@ import { playbackWindow, type BarSpan } from './music/playbackPlan';
 import { useMaterialPlayback } from './music/materialPlayback';
 import { observeAudioOutputChanges } from './music/audioOutput';
 import { midiFile, musicXml } from './music/export';
-import { importMusicXml } from './music/import';
 import {
   addPianoHand, barCount, barTicks, blankScore, changeBars, drumNames, durationLabel, eventAt, getTrack, insertPitchAt, instrumentNames, trackLabel,
   instruments, keys, MAX_TRACKS, meters, moveEvent, newPianoTracks, newTrack, noteLabel, pianoHand, pitchName, PPQ, removeTrack,
@@ -20,7 +19,7 @@ import {
   scoreTitleLabel, validateScore, withInstrument, writeEvent, type Instrument, type MeasureRange, type NoteEvent, type Score, type Selection, type Track,
 } from './music/score';
 import { initialProject, newCodexSession, readStartupProject, readMaterial, saveFile, validateProject, chooseProjectSavePath, chooseProjectToOpen,
-  openProjectDocument, openRecentProject, readWelcomeState, recoverProjectDraft, forgetRecentProject, encodeProject, projectFileName,
+  openProjectDocument, openRecentProject, readBrowserProjectFile, readWelcomeState, recoverProjectDraft, forgetRecentProject, encodeProject, projectFileName,
   type RecentProject, type RecoveryInfo, type Material, type Project, type ProjectWorkspace } from './project/storage';
 import { ProjectPersistence, type SaveStatus } from './project/persistence';
 import { exportWaveAudio, loadWaveReference, readWaveLaunch, waveBarRange, type WaveLaunch } from './project/waveAudio';
@@ -517,7 +516,7 @@ export default function App() {
     setMode('edit');
     setEditorOpen(true);
     if (!starting) setProjectEpoch(previous => previous + 1);
-    setError('');
+    setError(workspace.notice ?? '');
   }
   async function saveProject(asNew = false): Promise<boolean> {
     if (!ready || !editorOpen || saveDialog.current) return false;
@@ -632,11 +631,8 @@ export default function App() {
     event.target.value = '';
     if (!file) return;
     await transitionProject(async () => {
-      const content = await file.text();
-      const opened = /\.(musicxml|xml)$/i.test(file.name)
-        ? validateProject({ version: 1, score: importMusicXml(content, t), materials: [] })
-        : validateProject(JSON.parse(content));
-      if (await canSwitchProject()) loadWorkspace({ project: opened, file: null, dirty: true });
+      const opened = await readBrowserProjectFile(file, t);
+      if (await canSwitchProject()) loadWorkspace(opened);
     });
   }
   async function exportScore(format: 'musicxml' | 'mid') {
@@ -770,7 +766,7 @@ export default function App() {
     </div>)}</div> : <p className="muted">{t('录制或导入一段旋律 Demo。')}</p>}
   </div>;
 
-  const projectPicker = <input hidden type="file" accept=".rhythm,.json,.musicxml,.xml" ref={projectInput} onChange={event => void openProject(event)}/>;
+  const projectPicker = <input hidden type="file" accept=".rhythm,.json,.musicxml,.xml,.mid,.midi" ref={projectInput} onChange={event => void openProject(event)}/>;
   const waveRange = waveLaunch.kind === 'task' && editorOpen ? waveBarRange(score, range) : null;
   const cueFrames = waveLaunch.kind === 'task' ? (waveLaunch.request.end_ms - waveLaunch.request.start_ms) * WAVE_SAMPLE_RATE / 1000 : 0;
   const waveContext = waveLaunch.kind !== 'standalone' && <WaveCuePanel launch={waveLaunch} manifest={waveManifest}

@@ -40,7 +40,7 @@ export default function WelcomeScreen({ recentProjects, recovery, ready, busy, i
         </button>
         <button type="button" className="welcome-action" onClick={onOpen} disabled={disabled}>
           <span className="welcome-action-icon"><FolderOpen size={24}/></span>
-          <span><strong>{t('打开项目')}</strong><small>{t('Rhythm 项目或 MusicXML 乐谱')}</small></span>
+          <span><strong>{t('打开项目')}</strong><small>{t('Rhythm 项目、MusicXML 或 MIDI')}</small></span>
         </button>
       </section>
       <section className="welcome-recent" aria-label={t('最近项目')}>
