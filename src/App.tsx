@@ -1,13 +1,13 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import {
-  AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, CircleX, Download, Drum, FileAudio, FileMusic,
+  AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, CircleX, ClipboardPaste, Copy, Download, Drum, FileAudio, FileMusic,
   FilePlus2, FolderOpen, Guitar, Headphones, Library, ListMusic, Loader2, Metronome, Mic, Minus,
   Music2, MousePointer2, Pause, Piano, Play, Plus, Redo2, Repeat2, Save, SkipBack, Square, Trash2, Undo2, Volume2, VolumeX,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { message as dialogMessage } from '@tauri-apps/plugin-dialog';
-import Staff from './music/Staff';
 import { audition, usePlayback, WAVE_SAMPLE_RATE } from './music/playback';
+import { copyMeasureRange, pasteMeasureRange, type MeasureClipboard } from './music/measureClipboard';
 import { playbackWindow, type BarSpan } from './music/playbackPlan';
 import { useMaterialPlayback } from './music/materialPlayback';
 import { observeAudioOutputChanges } from './music/audioOutput';
@@ -29,8 +29,10 @@ import WaveCuePanel from './components/WaveCuePanel';
 import PreferencesButton from './components/PreferencesButton';
 import { useNativeTitlebar } from './components/nativeTitlebar';
 import { desktop, type ChatTurn, type SourceReference } from './codex/client';
-import { quantity } from './i18n';
+import { quantity, type Translate } from './i18n';
 import { usePreferences } from './preferences';
+
+const Staff = lazy(() => import('./music/Staff'));
 
 const durationButtons = [
   { ticks: 1920, label: '全音符' }, { ticks: 960, label: '二分音符' },
@@ -72,6 +74,30 @@ function RestGlyph() {
   return <svg width="16" height="20" viewBox="0 0 16 22" aria-hidden="true"><path d="m6 2 5 6-4 4 4 4-4-1-1 3 2 2" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round"/></svg>;
 }
 
+function ChordPitchControls({ pitches, choices, instrument, onEdit, t }: {
+  pitches: number[]; choices: number[]; instrument: Instrument; onEdit: (pitches: number[]) => void; t: Translate;
+}) {
+  const label = (pitch: number) => instrument === 'drums' ? t(drumNames[pitch]) : pitchName(pitch);
+  const unused = choices.filter(pitch => !pitches.includes(pitch));
+  return <fieldset className="chord-pitches">
+    <legend>{t(pitches.length > 1 ? '和弦音高' : '音高')}</legend>
+    {pitches.map((pitch, index) => <div className="chord-pitch" key={index}>
+      <select value={pitch} aria-label={t('第 {n} 个音高', { n: index + 1 })} onChange={event => {
+        const replacement = Number(event.target.value);
+        onEdit(pitches.map((value, part) => part === index ? replacement : value));
+      }}>{choices.map(value => <option key={value} value={value}
+        disabled={value !== pitch && pitches.includes(value)}>{label(value)}</option>)}</select>
+      {pitches.length > 1 && <IconButton label={t('移除音高 {pitch}', { pitch: label(pitch) })}
+        onClick={() => onEdit(pitches.filter(value => value !== pitch))}><Trash2 size={14}/></IconButton>}
+    </div>)}
+    {pitches.length < 6 && unused.length > 0 && <select aria-label={t('添加和弦音高')} value=""
+      onChange={event => onEdit([...pitches, Number(event.target.value)])}>
+      <option value="" disabled>{t('添加和弦音高')}</option>
+      {unused.map(pitch => <option key={pitch} value={pitch}>{label(pitch)}</option>)}
+    </select>}
+  </fieldset>;
+}
+
 export default function App() {
   const { language, t } = usePreferences();
   const titlebar = useNativeTitlebar();
@@ -86,6 +112,7 @@ export default function App() {
   const [sourceReferences, setSourceReferences] = useState<SourceReference[]>([]);
   const [selection, setSelection] = useState<Selection>(initialSelection(initial.score));
   const [selectionRange, setSelectionRange] = useState<MeasureRange | null>(null);
+  const [measureClipboard, setMeasureClipboard] = useState<MeasureClipboard | null>(null);
   const rangeAnchor = useRef<Selection | null>(null);
   const [ready, setReady] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -351,6 +378,25 @@ export default function App() {
     if (range) { commit(clearMeasureRange(score, range)); return; }
     if (note) editEvent(current, note.duration, []);
   }
+  function copyPassage() {
+    setMeasureClipboard(copyMeasureRange(score, range ?? measureRange(score, current, current)));
+    setError('');
+  }
+  function pastePassage() {
+    if (!measureClipboard) return;
+    try {
+      const pasted = pasteMeasureRange(score, measureClipboard, { ...current, bar: range?.startBar ?? current.bar });
+      const trackId = pasted.range.trackIds.includes(track.id) ? track.id : pasted.range.trackIds[0];
+      const location = { trackId, bar: pasted.range.startBar, start: 0 };
+      commit(pasted.score);
+      setNoteEntry(false);
+      setSelection(location);
+      if (trackId !== track.id) setInsertPitch(defaultPitch(getTrack(pasted.score, trackId)));
+      setSelectionRange(pasted.range);
+      rangeAnchor.current = location;
+      playback.seek(location.bar * capacity);
+    } catch (failure) { setError(message(failure)); }
+  }
   function toggleRest() {
     if (range || !active) return;
     setNoteEntry(false);
@@ -508,6 +554,7 @@ export default function App() {
     setAttached([]);
     setSelection(initialSelection(project.score));
     setSelectionRange(null);
+    setMeasureClipboard(null);
     rangeAnchor.current = null;
     setDraggedDuration(null);
     setInsertPitch(defaultPitch(project.score.tracks[0]));
@@ -669,7 +716,14 @@ export default function App() {
     if (event.key === 'Escape' && activeAudition) { event.preventDefault(); stopProposal(); return; }
     if (event.key === 'Escape' && range) { event.preventDefault(); focusSelection(current); return; }
     if (editing) return;
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
+    const key = event.key.toLowerCase();
+    const command = (event.metaKey || event.ctrlKey) && !event.altKey;
+    const scoreHasFocus = event.target instanceof Element && !!event.target.closest('.staff-editable, .bar-grid, .score-status');
+    if (mode === 'edit' && command && !event.shiftKey && !event.repeat && scoreHasFocus && window.getSelection()?.isCollapsed !== false) {
+      if (key === 'c') { event.preventDefault(); copyPassage(); return; }
+      if (key === 'v' && measureClipboard) { event.preventDefault(); pastePassage(); return; }
+    }
+    if ((event.metaKey || event.ctrlKey) && key === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
     else if (mode === 'edit' && event.key.toLowerCase() === 'v' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault(); setNoteEntry(false);
     }
@@ -694,14 +748,16 @@ export default function App() {
     ? '等待自动保存' : saveStatus.phase === 'saving' ? '正在保存…' : saveStatus.phase === 'saved' ? '项目已保存'
       : saveStatus.phase === 'draft' ? '本机草稿已保存' : !saveStatus.dirty && saveStatus.file ? '项目已保存 · 草稿异常'
         : saveStatus.recoverySaved ? '草稿已保存 · 文件待保存' : '保存失败';
-  const availablePitches = track.instrument === 'drums' ? Object.keys(drumNames).map(Number)
-    : Array.from({ length: track.instrument === 'guitar' ? 44 : 88 }, (_, index) => index + (track.instrument === 'guitar' ? 40 : 21)).reverse();
+  const availablePitches = useMemo(() => track.instrument === 'drums' ? Object.keys(drumNames).map(Number)
+    : Array.from({ length: track.instrument === 'guitar' ? 44 : 88 }, (_, index) => index + (track.instrument === 'guitar' ? 40 : 21)).reverse(),
+  [track.instrument]);
   const displayedPitch = note?.pitches[0] ?? (availablePitches.includes(insertPitch) ? insertPitch : availablePitches[0]);
   const selectedDuration = active?.duration ?? insertDuration;
   const toolbarDuration = noteEntry ? insertDuration : selectedDuration;
   const restToggleLabel = t(active?.rest ? '转为音符' : '转为休止符');
   const selectedMeasure = t('第 {n} 小节', { n: current.bar + 1 });
   const selectedTrack = trackLabel(track, t);
+  const pitchText = (pitch: number) => track.instrument === 'drums' ? t(drumNames[pitch]) : pitchName(pitch);
   const restToggleIcon = active?.rest ? <Music2 size={17}/> : <RestGlyph/>;
   const selectionPanel = <div className="detail-panel">
     <div className="detail-heading"><TrackIcon size={18}/><h3>{range ? rangeLabel(score, range, t) : selectedTrack + ' · ' + selectedMeasure}</h3></div>
@@ -714,15 +770,33 @@ export default function App() {
       <label>{t('位置')}<input readOnly value={t('{n} 拍', { n: 1 + current.start / PPQ })}/></label>
       <label>{t('时值')}<select value={noteEntry && active?.rest ? insertDuration : selectedDuration} onChange={event => chooseDuration(Number(event.target.value))}>
         {[1920, 1440, 960, 720, 480, 360, 240, 120].map(ticks => <option key={ticks} value={ticks}>{t(durationLabel(ticks))}</option>)}</select></label>
-      <label>{t('音高')}<select value={displayedPitch} onChange={event => choosePitch(Number(event.target.value))}>{availablePitches.map(pitch =>
-        <option key={pitch} value={pitch}>{track.instrument === 'drums' ? t(drumNames[pitch]) : pitchName(pitch)}</option>)}</select></label>
-      <label>{t('音符')}<input readOnly value={active ? noteLabel(track, active.pitches, t) : t('休止符')}/></label>
+      {!note && <>
+        <label>{t('音高')}<select value={displayedPitch} onChange={event => choosePitch(Number(event.target.value))}>{availablePitches.map(pitch =>
+          <option key={pitch} value={pitch}>{pitchText(pitch)}</option>)}</select></label>
+        <label>{t('音符')}<input readOnly value={t('休止符')}/></label>
+      </>}
     </div>
+    {note && <ChordPitchControls pitches={note.pitches} choices={availablePitches} instrument={track.instrument} t={t}
+      onEdit={pitches => editEvent(current, note.duration, pitches)}/>}
     <div className="panel-buttons">
       <button className="secondary-button" disabled={!active} onClick={toggleRest} title={restToggleLabel + ' (R)'} aria-keyshortcuts="R">{restToggleIcon} {restToggleLabel}</button>
       {note && <><button className="secondary-button" onClick={addNote}><Plus size={15}/> {t('添加到空拍')}</button>
         <button className="secondary-button" onClick={() => sound(note.pitches)}><Play size={14}/> {t('试听')}</button></>}
     </div></>}
+    {mode === 'edit' && <>
+      <div className="panel-buttons">
+        <button className="secondary-button" onClick={copyPassage} aria-keyshortcuts="Meta+C Control+C">
+          <Copy size={14}/> {t('复制小节')}
+        </button>
+        <button className="secondary-button" disabled={!measureClipboard} onClick={pastePassage}
+          aria-keyshortcuts="Meta+V Control+V" title={t('从当前小节开始覆盖，谱尾不足时补足小节')}>
+          <ClipboardPaste size={14}/> {t('粘贴小节')}
+        </button>
+      </div>
+      {measureClipboard && <small className="clipboard-status" role="status">{t('已复制 {measures}', {
+        measures: quantity(language, measureClipboard.barCount, '小节', 'measure'),
+      })}</small>}
+    </>}
     <div className="panel-divider"/>
     <div className="detail-heading"><h3>{t('音轨属性')}</h3></div>
     <label className="field-label">{t('名称')}<input key={track.id} value={track.name} onChange={event => {
@@ -949,11 +1023,13 @@ export default function App() {
                   onClick={() => addOtherPianoHand(true)}><Piano size={13}/> {t('拆分为双手谱表')}</button>
                   : canAddPianoHand && <button className="secondary-button" onClick={() => addOtherPianoHand()}><Plus size={13}/> {t('添加{hand}谱表', { hand: t(missingHand) })}</button>}
               </div>
-              <Staff score={score} tracks={visibleTracks} selection={current} range={range} soundingTick={playback.playing ? playback.position : null}
-                playheadTick={playheadTick}
-                editable={mode === 'edit'} entryDuration={mode === 'edit' && noteEntry ? insertDuration : null}
-                draggedDuration={draggedDuration} onSelect={select} onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
-                barsPerSystem={barsPerSystem}/>
+              <Suspense fallback={<div className="staff-loading" role="status"><Loader2 size={16} className="spin"/> {t('正在排版乐谱…')}</div>}>
+                <Staff score={score} tracks={visibleTracks} selection={current} range={range} soundingTick={playback.playing ? playback.position : null}
+                  playheadTick={playheadTick}
+                  editable={mode === 'edit'} entryDuration={mode === 'edit' && noteEntry ? insertDuration : null}
+                  draggedDuration={draggedDuration} onSelect={select} onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
+                  barsPerSystem={barsPerSystem}/>
+              </Suspense>
             </section>
           </div>
         </div>

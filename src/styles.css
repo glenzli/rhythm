@@ -278,6 +278,7 @@ h1,h2,h3,p { margin: 0; }
 .score-scroll { flex: 1; min-height: 0; overflow: auto; padding: 24px 24px 28px; display: flex; align-items: flex-start; }
 .paper-wrap { flex: none; margin: auto; max-width: 1040px; }
 .score-paper { background: var(--paper); padding: 34px 28px 32px; min-height: max(480px, 58vh); box-shadow: 0 5px 17px #171b2621; border: 1px solid var(--paper-border); border-radius: 3px; }
+.staff-loading { display: flex; align-items: center; gap: 8px; padding: 22px 0; color: var(--muted); font-size: 12px; }
 .score-title-area { padding-bottom: 17px; }
 .score-title { border: none; background: transparent; width: 100%; text-align: center; font-family: "Songti SC", "Noto Serif CJK SC", Georgia, serif; font-size: 29px; font-weight: 650; letter-spacing: .075em; padding: 6px; color: var(--ink); }
 .score-attribution { display: flex; justify-content: space-between; align-items: center; margin-top: 15px; padding: 0 6px; font-family: Georgia, serif; font-size: 13px; color: var(--secondary-ink); }
@@ -374,7 +375,12 @@ h1,h2,h3,p { margin: 0; }
 .detail-heading h3 { font-size: 13px; font-weight: 650; }
 .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .field-grid label, .field-label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; min-width: 0; }
-.field-grid input, .field-grid select, .field-label input, .field-label select { min-height: 32px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); width: 100%; }
+.field-grid input, .field-grid select, .field-label input, .field-label select, .chord-pitches select { min-height: 32px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); width: 100%; }
+.chord-pitches { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 5px; }
+.chord-pitches legend { color: var(--muted); font-size: 12px; margin-bottom: 5px; padding: 0; }
+.chord-pitch { display: flex; align-items: center; gap: 5px; }
+.chord-pitches select { font-size: 12px; }
+.clipboard-status { color: var(--muted); font-size: 11px; }
 .panel-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
 .panel-divider { height: 1px; background: var(--line); margin: 3px 0; }
 .danger { color: var(--danger); justify-self: start; }

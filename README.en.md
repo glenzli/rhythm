@@ -25,7 +25,8 @@ Manual editing and playback work without a Codex connection. Projects and acoust
 
 ## Editing and playback
 
-- Edit a two-hand piano score or add nylon-string guitar and drum tracks. Edit chords and rests, drag notes to change timing or pitch, and select passages for local edits.
+- Edit a two-hand piano score or add nylon-string guitar and drum tracks. Drag notes to change timing or pitch, and add, remove, or replace individual pitches in a chord from the Selection panel.
+- Copy the current measure or a passage. Paste replaces measures at the destination, extends the score as needed, and can be undone in one step.
 - Playback uses bundled samples and a moving cursor. Select measures to audition them or play them on a loop. The transport also has tempo control, track muting, and a metronome.
 - Export aligned WAV stems with an editable score for mixing in Wave.
 - Use **Settings** in the upper-right corner to switch between Simplified Chinese and English or select the system, light, or dark appearance.
@@ -37,6 +38,7 @@ Manual editing and playback work without a Codex connection. Projects and acoust
 | Change timing / Change pitch | Drag horizontally / Drag vertically |
 | Convert between a note and a rest | R |
 | Select a passage | Shift-click or drag from an empty part of the staff |
+| Copy / Paste measures | ⌘C / ⌘V in the staff or measure list |
 | Undo / Redo | ⌘Z / ⌘Shift Z |
 | Save / Save As | ⌘S / ⌘Shift S |
 
