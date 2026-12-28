@@ -259,6 +259,7 @@ h1,h2,h3,p { margin: 0; }
 .tempo-control input::-webkit-inner-spin-button { appearance: none; }
 .tempo-control span { color: var(--muted); font-size: 10px; }
 .transport-time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.transport-range { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--icon-ink); font-size: 11px; }
 .duration-buttons { display: flex; flex: none; align-items: center; gap: 3px; }
 .duration-buttons button { min-width: 28px; height: 29px; border-radius: 6px; font-size: 20px; font-family: "Apple Symbols", "Noto Music", serif; line-height: 1; display: inline-grid; place-items: center; }
 .duration-buttons button.active { background: var(--accent-soft); color: var(--accent); }
@@ -360,7 +361,9 @@ h1,h2,h3,p { margin: 0; }
 .proposal { padding: 10px; border: 1px solid var(--accent-line); background: var(--accent-faint); border-radius: 8px; margin-top: 9px; }
 .proposal-title { display: flex; align-items: center; gap: 5px; font-weight: 600; color: var(--accent-ink); }
 .proposal p { font-size: 11px; color: var(--icon-ink); margin: 5px 0 8px; }
-.proposal-actions { display: flex; align-items: center; gap: 7px; }
+.proposal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.proposal-audition { margin-bottom: 8px; }
+.proposal-audition button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .applied { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--success); }
 .primary-button, .secondary-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 9px; min-height: 30px; border-radius: 7px; font-size: 12px; border: 1px solid var(--line); }
 .primary-button { color: var(--on-primary); background: var(--primary); border-color: var(--ink); }

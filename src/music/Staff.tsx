@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, type RefObject } from 'react';
 import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, StaveNote, Voice } from 'vexflow/bravura';
 import { barTicks, durations, inMeasureRange, NOTE_GRID, noteLabel, pianoHand, slots, trackClef, type MeasureRange, type Score, type Selection, type Track } from './score';
 import { notationKey, playheadAnchors, scoreTickPosition, xAtTick } from './staffGeometry';
@@ -65,17 +65,37 @@ function NotePreview({ preview, instrument, height }: { preview: StaffPreview; i
   </svg>;
 }
 
-interface SystemProps extends Pick<Props, 'score' | 'tracks' | 'selection' | 'range' | 'soundingTick' | 'editable' | 'entryDuration'> {
+interface DrawingProps extends Pick<Props, 'score' | 'tracks'> {
   first: number;
   count: number;
   layouts: Map<string, StaffMeasureLayout>;
+}
+
+function sameDrawing(a: DrawingProps, b: DrawingProps) {
+  if (a.first !== b.first || a.count !== b.count || a.layouts !== b.layouts
+    || a.score.key !== b.score.key || a.score.meter !== b.score.meter || a.tracks.length !== b.tracks.length) return false;
+  return a.tracks.every((track, row) => {
+    const next = b.tracks[row];
+    if (track === next) return true;
+    if (track.id !== next.id || track.instrument !== next.instrument || trackClef(track) !== trackClef(next)
+      || pianoHand(track) !== pianoHand(next)) return false;
+    for (let bar = a.first; bar < a.first + a.count; bar++) {
+      if (track.measures[bar] !== next.measures[bar]) return false;
+    }
+    return true;
+  });
+}
+
+interface SystemProps extends DrawingProps, Pick<Props, 'range' | 'soundingTick' | 'editable' | 'entryDuration'> {
+  selection: Selection | null;
+  dragSource: Selection | null;
   preview: StaffPreview | null;
 }
 
-const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range, soundingTick, editable, entryDuration, first, count, layouts, preview }: SystemProps) {
+// The engraving has its own memo boundary. A new track array or a move of the
+// playhead should not replace SVG for bars whose note data stayed the same.
+const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, layouts, root }: DrawingProps & { root: RefObject<HTMLDivElement | null> }) {
   const { t } = usePreferences();
-  const root = useRef<HTMLDivElement>(null);
-  const dragSource = preview?.source;
   const capacity = barTicks(score.meter);
   const [upperTrack, lowerTrack] = tracks;
   const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0);
@@ -233,7 +253,18 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
         if (layouts.get(bar) === geometry) layouts.delete(bar);
       }
     };
-  }, [score.key, score.meter, upperTrack, lowerTrack, height, first, count, capacity, layouts, t]);
+  }, [score.key, score.meter, upperTrack, lowerTrack, height, first, count, capacity, layouts, root, t]);
+
+  return <div className="staff-render" ref={root}/>;
+}, sameDrawing);
+
+const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, editable, entryDuration, preview, dragSource, ...drawing }: SystemProps) {
+  const { t } = usePreferences();
+  const root = useRef<HTMLDivElement>(null);
+  const { score, tracks, first, count } = drawing;
+  const [upperTrack, lowerTrack] = tracks;
+  const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0);
+  const capacity = barTicks(score.meter);
 
   useEffect(() => {
     const container = root.current;
@@ -241,10 +272,10 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
     for (const element of container.querySelectorAll<SVGElement>('[data-bar]')) {
       const bar = Number(element.dataset.bar);
       const start = Number(element.dataset.start);
-      const selected = selection.trackId === element.dataset.trackId && selection.bar === bar;
+      const selected = selection?.trackId === element.dataset.trackId && selection?.bar === bar;
       const inRange = !!range && inMeasureRange(range, element.dataset.trackId ?? '', bar);
       element.classList.toggle('bar-selected', (range ? inRange : selected) && element.classList.contains('bar-area'));
-      element.classList.toggle('symbol-selected', range ? inRange && element.classList.contains('staff-symbol') : selected && selection.start === start);
+      element.classList.toggle('symbol-selected', range ? inRange && element.classList.contains('staff-symbol') : selected && selection?.start === start);
       element.classList.toggle('symbol-drag-origin', !!dragSource && dragSource.trackId === element.dataset.trackId
         && dragSource.bar === bar && dragSource.start === start);
       if (element.classList.contains('staff-symbol')) {
@@ -271,11 +302,11 @@ const StaffSystem = memo(function StaffSystem({ score, tracks, selection, range,
   }, [soundingTick, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, t]);
 
   return <div className="staff-system">
-    <div className="staff-render" ref={root}/>
-    {preview && preview.destination.bar >= first && preview.destination.bar < first + count
-      && <NotePreview preview={preview} instrument={upperTrack.instrument} height={height}/>}
+    <StaffDrawing {...drawing} root={root}/>
+    {preview && <NotePreview preview={preview} instrument={upperTrack.instrument} height={height}/>}
   </div>;
-});
+}, (a, b) => sameDrawing(a, b) && a.selection === b.selection && a.range === b.range && a.dragSource === b.dragSource
+  && a.soundingTick === b.soundingTick && a.preview === b.preview && a.editable === b.editable && a.entryDuration === b.entryDuration);
 
 interface Playhead { group: SVGGElement; line: SVGLineElement }
 
@@ -323,7 +354,7 @@ function followPlayhead(svg: SVGSVGElement, x: number, followSystem: boolean) {
 }
 
 export default function Staff(props: Props) {
-  const { language } = usePreferences();
+  const { t } = usePreferences();
   const layouts = useRef(new Map<string, StaffMeasureLayout>());
   const playhead = useRef<Playhead | null>(null);
   const wasPlaying = useRef(false);
@@ -358,7 +389,7 @@ export default function Staff(props: Props) {
     cursor.line.setAttribute('y2', String(bottom - top));
     followPlayhead(upper.svg, x, nextSystem || (playing && !wasPlaying.current));
     wasPlaying.current = playing;
-  }, [props.playheadTick, playing, props.tracks, props.score.key, props.score.meter, props.barsPerSystem, capacity, language]);
+  }, [props.playheadTick, playing, props.tracks, props.score.key, props.score.meter, props.barsPerSystem, capacity, t]);
 
   useEffect(() => () => { playhead.current?.group.remove(); }, []);
 
@@ -369,10 +400,14 @@ export default function Staff(props: Props) {
     {Array.from({ length: Math.ceil(props.tracks[0].measures.length / props.barsPerSystem) }, (_, index) => {
       const first = index * props.barsPerSystem;
       const count = Math.min(props.barsPerSystem, props.tracks[0].measures.length - first);
-      return <StaffSystem key={first} score={props.score} tracks={props.tracks} selection={props.selection}
-        range={props.range} editable={props.editable} entryDuration={props.entryDuration}
-        soundingTick={playingBar >= first && playingBar < first + count ? highlightTick : null}
-        layouts={layouts.current} preview={preview} first={first} count={count} />;
+      const end = first + count;
+      const within = (bar: number) => first <= bar && bar < end;
+      const range = props.range && props.range.startBar < end && props.range.endBar >= first ? props.range : null;
+      return <StaffSystem key={first} score={props.score} tracks={props.tracks} selection={within(props.selection.bar) ? props.selection : null}
+        range={range} editable={props.editable} entryDuration={props.entryDuration}
+        soundingTick={within(playingBar) ? highlightTick : null} layouts={layouts.current}
+        dragSource={preview?.source && within(preview.source.bar) ? preview.source : null}
+        preview={preview && within(preview.destination.bar) ? preview : null} first={first} count={count}/>;
     })}
   </div>;
 }

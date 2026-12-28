@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { Activity, ArrowUp, AtSign, Check, ChevronDown, FileAudio, FileMusic, History, Loader2, MessageCircle, Mic,
-  Plus, RefreshCw, Square, Target, X } from 'lucide-react';
+  Play, Plus, RefreshCw, Square, Target, X } from 'lucide-react';
 import { applyProposal, barCount, getTrack, id, rangeLabel, trackLabel, type MeasureRange, type Score, type Selection, type ScoreProposal } from '../music/score';
+import { proposalBarSpan, type BarSpan } from '../music/playbackPlan';
 import { newCodexSession, type Material } from '../project/storage';
 import { quantity } from '../i18n';
 import { usePreferences } from '../preferences';
@@ -9,6 +10,7 @@ import { askCodex, desktop, modelCatalog, onCodexProgress, stopCodex, recoveryHi
   type CodexModel, type ChatTurn, type CodexToolActivity, type CodexSession, type SessionContinuity, type SourceReference } from '../codex/client';
 
 type Tab = 'selection' | 'score' | 'materials' | 'history';
+export interface ProposalAudition { id: string; variant: 'before' | 'after' }
 interface Props {
   score: Score;
   selection: Selection;
@@ -26,6 +28,9 @@ interface Props {
   onRecord: () => void;
   recording: boolean;
   onApply: (score: Score) => void;
+  onAudition: (audition: ProposalAudition, version: Score, span?: BarSpan) => void;
+  activeAudition: ProposalAudition | null;
+  onStopAudition: () => void;
   selectionPanel: ReactNode;
   scorePanel: ReactNode;
   materialsPanel: ReactNode;
@@ -174,16 +179,36 @@ export default function CodexDock(props: Props) {
       }
     }
   }
-  function apply(turn: ChatTurn) {
+  function candidateFor(turn: ChatTurn) {
     if (!turn.proposal || turn.base !== JSON.stringify(score)) {
-      setApplyError('乐谱已经发生变化，请让 Codex 根据当前乐谱更新方案。');
-      return;
+      throw new Error('乐谱已经发生变化，请让 Codex 根据当前乐谱更新方案。');
     }
+    return applyProposal(score, turn.proposal, turn.range);
+  }
+  function apply(turn: ChatTurn) {
     try {
-      props.onApply(applyProposal(score, turn.proposal, turn.range));
+      props.onApply(candidateFor(turn));
       setTurns(previous => previous.map(item => item.id === turn.id ? { ...item, status: 'applied' } : item));
       setApplyError('');
     } catch (error) { setApplyError(reason(error)); }
+  }
+  function auditionProposal(turn: ChatTurn, variant: ProposalAudition['variant']) {
+    if (!turn.proposal) return;
+    if (props.activeAudition?.id === turn.id && props.activeAudition.variant === variant) {
+      props.onStopAudition();
+      return;
+    }
+    try {
+      const candidate = candidateFor(turn);
+      const span = turn.range ?? proposalBarSpan(score, turn.proposal);
+      props.onAudition({ id: turn.id, variant }, variant === 'before' ? score : candidate, span);
+      setApplyError('');
+    } catch (error) { setApplyError(reason(error)); }
+  }
+  function discard(turn: ChatTurn) {
+    if (props.activeAudition?.id === turn.id) props.onStopAudition();
+    setTurns(previous => previous.map(item => item.id === turn.id ? { ...item, status: 'discarded' } : item));
+    setApplyError('');
   }
 
   return <aside className="right-dock" aria-label={t('Codex 会话')}>
@@ -191,7 +216,9 @@ export default function CodexDock(props: Props) {
       <div className="dock-actions">
         <span className={'connection-dot ' + connection} title={connection === 'ready' ? t('Codex 已连接') : t('Codex 连接状态')} />
         <button className="icon-button" aria-label={t('刷新 Codex 连接')} title={t('刷新 Codex 连接')} disabled={!desktop || connection === 'checking'} onClick={() => void connect()}><RefreshCw size={15}/></button>
-        <button className="icon-button" disabled={!!requestId || !turns.length} title={t('新会话')} aria-label={t('新会话')} onClick={() => { setTurns([]); props.setSession(newCodexSession()); }}><Plus size={18}/></button>
+        <button className="icon-button" disabled={!!requestId || !turns.length} title={t('新会话')} aria-label={t('新会话')} onClick={() => {
+          props.onStopAudition(); setTurns([]); props.setSession(newCodexSession()); setApplyError('');
+        }}><Plus size={18}/></button>
       </div>
     </header>
     <nav className="dock-tabs" aria-label={t('会话工作区')}>
@@ -230,10 +257,22 @@ export default function CodexDock(props: Props) {
                 turn.proposal.title !== null ? t('更新标题') : ''].filter(Boolean).join(' · ') || t('乐谱调整')}</p>
               {turn.status === 'applied' ? <span className="applied"><Check size={14}/> {t('已应用修改')}</span>
                 : turn.status === 'discarded' ? <span className="muted">{t('已舍弃')}</span>
-                : <div className="proposal-actions">
-                  <button className="primary-button" onClick={() => apply(turn)}>{t('应用修改')}</button>
-                  <button className="secondary-button" onClick={() => setTurns(previous => previous.map(item => item.id === turn.id ? { ...item, status: 'discarded' } : item))}>{t('舍弃')}</button>
-                </div>}
+                : <>
+                  <div className="proposal-actions proposal-audition">
+                    {(['before', 'after'] as const).map(variant => {
+                      const playing = props.activeAudition?.id === turn.id && props.activeAudition.variant === variant;
+                      return <button key={variant} className="secondary-button" aria-pressed={playing}
+                        onClick={() => auditionProposal(turn, variant)}>
+                        {playing ? <Square size={12}/> : <Play size={12}/>}
+                        {t(variant === 'before' ? '试听原谱' : '试听提案')}
+                      </button>;
+                    })}
+                  </div>
+                  <div className="proposal-actions">
+                    <button className="primary-button" onClick={() => apply(turn)}>{t('应用修改')}</button>
+                    <button className="secondary-button" onClick={() => discard(turn)}>{t('舍弃')}</button>
+                  </div>
+                </>}
             </div>}
           </div>}
         </article>)}

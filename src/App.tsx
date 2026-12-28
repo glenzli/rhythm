@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import {
   AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, CircleX, Download, Drum, FileAudio, FileMusic,
   FilePlus2, FolderOpen, Guitar, Headphones, Library, ListMusic, Loader2, Metronome, Mic, Minus,
@@ -8,6 +8,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { message as dialogMessage } from '@tauri-apps/plugin-dialog';
 import Staff from './music/Staff';
 import { audition, usePlayback, WAVE_SAMPLE_RATE } from './music/playback';
+import { playbackWindow, type BarSpan } from './music/playbackPlan';
 import { useMaterialPlayback } from './music/materialPlayback';
 import { observeAudioOutputChanges } from './music/audioOutput';
 import { midiFile, musicXml } from './music/export';
@@ -23,7 +24,7 @@ import { initialProject, newCodexSession, readStartupProject, readMaterial, save
   type RecentProject, type RecoveryInfo, type Material, type Project, type ProjectWorkspace } from './project/storage';
 import { ProjectPersistence, type SaveStatus } from './project/persistence';
 import { exportWaveAudio, loadWaveReference, readWaveLaunch, waveBarRange, type WaveLaunch } from './project/waveAudio';
-import CodexDock from './components/CodexDock';
+import CodexDock, { type ProposalAudition } from './components/CodexDock';
 import WelcomeScreen from './components/WelcomeScreen';
 import WaveCuePanel from './components/WaveCuePanel';
 import PreferencesButton from './components/PreferencesButton';
@@ -50,11 +51,11 @@ function formatTime(seconds: number) {
 }
 function sizeLabel(size: number) { return size >= 1024 * 1024 ? (size / 1024 / 1024).toFixed(1) + ' MB' : Math.ceil(size / 1024) + ' KB'; }
 function message(error: unknown) { return error instanceof Error ? error.message : String(error); }
-function IconButton({ label, children, onClick, disabled = false, active = false, className = '' }: {
-  label: string; children: ReactNode; onClick: () => void; disabled?: boolean; active?: boolean; className?: string;
+function IconButton({ label, children, onClick, disabled = false, active = false, pressed, className = '' }: {
+  label: string; children: ReactNode; onClick: () => void; disabled?: boolean; active?: boolean; pressed?: boolean; className?: string;
 }) {
   return <button type="button" className={['icon-button', active ? 'active' : '', className].filter(Boolean).join(' ')} aria-label={label}
-    title={label} onClick={onClick} disabled={disabled}>{children}</button>;
+    title={label} onClick={onClick} disabled={disabled} aria-pressed={pressed}>{children}</button>;
 }
 
 
@@ -147,17 +148,22 @@ export default function App() {
   const barsPerSystem = useMemo(() => track.measures.some((_, bar) =>
     new Set(visibleTracks.flatMap(item => slots(item.measures[bar], capacity).map(slot => slot.start))).size > 8) ? 2 : 4,
   [track, visibleTracks, capacity]);
-  const playback = usePlayback();
+  const playback = usePlayback(setError);
+  const proposalPlayback = usePlayback(setError);
+  const [auditionedProposal, setAuditionedProposal] = useState<ProposalAudition | null>(null);
+  const activeAudition = proposalPlayback.playing || proposalPlayback.loading ? auditionedProposal : null;
+  const transportWindow = playbackWindow(score, range ?? undefined);
   const materialPlayback = useMaterialPlayback(setError);
   const { playing: materialPlaying, stop: stopMaterial } = materialPlayback;
   const currentPlaybackBar = Math.min(barCount(score) - 1, Math.floor(playback.position / capacity));
   const playheadTick = materialPlaying === null && (playback.playing || playback.loading || playback.position > 0)
     ? playback.position : null;
 
-  useEffect(() => observeAudioOutputChanges(() => {
-    playback.outputChanged();
+  const outputChanged = useEffectEvent(() => {
+    (activeAudition ? proposalPlayback : playback).outputChanged();
     materialPlayback.outputChanged();
-  }), [playback.outputChanged, materialPlayback.outputChanged]);
+  });
+  useEffect(() => observeAudioOutputChanges(() => outputChanged()), []);
   useEffect(() => {
     let alive = true;
     async function start() {
@@ -209,6 +215,7 @@ export default function App() {
     try {
       validateScore(candidate);
       playback.stop();
+      stopProposal();
       setHistory(previous => JSON.stringify(previous.score) === JSON.stringify(candidate) ? previous
         : { past: [...previous.past.slice(-39), previous.score], score: candidate, future: [] });
       setError('');
@@ -220,6 +227,7 @@ export default function App() {
   }
   function undo() {
     playback.stop();
+    stopProposal();
     setHistory(previous => previous.past.length ? {
       past: previous.past.slice(0, -1), score: previous.past[previous.past.length - 1],
       future: [previous.score, ...previous.future],
@@ -227,18 +235,23 @@ export default function App() {
   }
   function redo() {
     playback.stop();
+    stopProposal();
     setHistory(previous => previous.future.length ? {
       past: [...previous.past, previous.score], score: previous.future[0], future: previous.future.slice(1),
     } : previous);
   }
   function selectRange(anchor: Selection, end: Selection) {
     rangeAnchor.current = anchor;
-    setSelectionRange(measureRange(score, anchor, end));
+    const next = measureRange(score, anchor, end);
+    playback.stop();
+    playback.seek(next.startBar * capacity);
+    setSelectionRange(next);
     setSelection(end);
     if (track.id !== end.trackId) setInsertPitch(defaultPitch(getTrack(score, end.trackId)));
     setNoteEntry(false);
   }
   function focusSelection(next: Selection) {
+    if (range) playback.stop();
     rangeAnchor.current = next;
     setSelectionRange(null);
     setSelection(next);
@@ -253,10 +266,10 @@ export default function App() {
   function selectBar(bar: number, extend = false) {
     const next = Math.max(0, Math.min(barCount(score) - 1, bar));
     select({ trackId: track.id, bar: next, start: slots(track.measures[next], capacity)[0].start }, extend);
-    if (!playback.playing) playback.seek(next * capacity);
+    if (!extend && (!playback.playing || range)) playback.seek(next * capacity);
   }
   function sound(pitches: number[], instrument = track.instrument) {
-    if (!playback.playing && !playback.loading) void audition(instrument, pitches).catch(failure => setError(message(failure)));
+    if (!playback.playing && !playback.loading && !activeAudition) void audition(instrument, pitches).catch(failure => setError(message(failure)));
   }
   function editEvent(location: Selection, duration: number, pitches: number[]) {
     try {
@@ -293,14 +306,14 @@ export default function App() {
     else if (active?.rest) setNoteEntry(true);
   }
   function toggleNoteEntry() {
-    if (!noteEntry) setSelectionRange(null);
+    if (!noteEntry && range) focusSelection(current);
     if (!noteEntry && active) setInsertDuration(active.duration);
     setNoteEntry(!noteEntry);
     setError('');
   }
   function chooseToolbarDuration(ticks: number) {
     if (noteEntry || !note || range) {
-      setSelectionRange(null);
+      if (range) focusSelection(current);
       setInsertDuration(ticks);
       setNoteEntry(true);
     } else {
@@ -389,11 +402,32 @@ export default function App() {
   }
   function playScore() {
     if (playback.playing || playback.loading) { playback.stop(); return; }
+    stopProposal();
     stopMaterial();
-    void playback.play(score, loop, metronome);
+    setError('');
+    void playback.play(score, { loop, metronome, span: range ?? undefined });
+  }
+  function stopProposal() {
+    proposalPlayback.stop(true);
+    setAuditionedProposal(null);
+  }
+  function playProposal(audition: ProposalAudition, version: Score, span?: BarSpan) {
+    playback.stop();
+    stopMaterial();
+    proposalPlayback.stop();
+    proposalPlayback.seek(playbackWindow(version, span).start);
+    setAuditionedProposal(audition);
+    setError('');
+    void proposalPlayback.play(version, { span });
+  }
+  function resetTransport() {
+    playback.stop();
+    stopProposal();
+    playback.seek(transportWindow.start);
   }
   function playMaterial(material: Material) {
     playback.stop();
+    stopProposal();
     materialPlayback.play(material);
   }
   async function playWaveReference() {
@@ -404,6 +438,7 @@ export default function App() {
     try {
       wavePreviewUrl.current ??= await loadWaveReference();
       playback.stop();
+      stopProposal();
       materialPlayback.play({ id: wavePreviewId, dataUrl: wavePreviewUrl.current });
     } catch (failure) { setError('无法读取 Wave 参考混音：' + message(failure)); }
     finally {
@@ -427,6 +462,7 @@ export default function App() {
     try {
       if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw new Error('当前环境无法录音，请在桌面应用或受支持的浏览器中打开。');
       playback.stop();
+      stopProposal();
       stopMaterial();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       let recorder: MediaRecorder;
@@ -463,7 +499,7 @@ export default function App() {
   function loadWorkspace(workspace: ProjectWorkspace, starting = false) {
     const { project } = workspace;
     persistence.reset(waveLaunch.kind !== 'standalone' && workspace.file ? { ...workspace, file: null, dirty: true } : workspace);
-    if (!starting) { playback.stop(true); stopMaterial(); }
+    if (!starting) { playback.stop(true); stopProposal(); stopMaterial(); }
     setHistory({ past: [], score: project.score, future: [] });
     setMaterials(project.materials);
     setWaveManifest(null);
@@ -578,6 +614,7 @@ export default function App() {
       if (recording) { setError('请先停止录音并保存素材。'); return; }
       if (!await persistence.flush()) { setError('当前修改尚未保存，请重试。'); return; }
       playback.stop(true);
+      stopProposal();
       stopMaterial();
       setNoteEntry(false);
       setMenu(null);
@@ -623,36 +660,38 @@ export default function App() {
     });
   }
 
-  useEffect(() => {
-    function shortcuts(event: KeyboardEvent) {
-      const editing = event.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName);
-      if (event.metaKey || event.ctrlKey) {
-        if (projectTransition.current && ['n', 'o', 's'].includes(event.key.toLowerCase())) { event.preventDefault(); return; }
-        if (event.key.toLowerCase() === 'o') { event.preventDefault(); void chooseOpenProject(); return; }
-        if (event.key.toLowerCase() === 'n') { event.preventDefault(); void newProject(); return; }
-      }
-      if (!editorOpen) return;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void saveProject(event.shiftKey); return; }
-      if (event.key === 'Escape' && noteEntry) { event.preventDefault(); setNoteEntry(false); return; }
-      if (event.key === 'Escape' && range) { event.preventDefault(); setSelectionRange(null); rangeAnchor.current = current; return; }
-      if (editing) return;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
-      else if (mode === 'edit' && event.key.toLowerCase() === 'v' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-        event.preventDefault(); setNoteEntry(false);
-      }
-      else if (mode === 'edit' && event.key.toLowerCase() === 'n' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
-        event.preventDefault(); toggleNoteEntry();
-      }
-      else if (mode === 'edit' && !range && event.key.toLowerCase() === 'r' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
-        event.preventDefault(); toggleRest();
-      }
-      else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); transpose(event.key === 'ArrowUp' ? 1 : -1); }
-      else if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); removeNote(); }
-      else if (event.code === 'Space' && !(event.target instanceof Element && event.target.closest('button, [role="button"]'))) { event.preventDefault(); playScore(); }
+  const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
+    const editing = event.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName);
+    if (event.metaKey || event.ctrlKey) {
+      if (projectTransition.current && ['n', 'o', 's'].includes(event.key.toLowerCase())) { event.preventDefault(); return; }
+      if (event.key.toLowerCase() === 'o') { event.preventDefault(); void chooseOpenProject(); return; }
+      if (event.key.toLowerCase() === 'n') { event.preventDefault(); void newProject(); return; }
     }
+    if (!editorOpen) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void saveProject(event.shiftKey); return; }
+    if (event.key === 'Escape' && noteEntry) { event.preventDefault(); setNoteEntry(false); return; }
+    if (event.key === 'Escape' && activeAudition) { event.preventDefault(); stopProposal(); return; }
+    if (event.key === 'Escape' && range) { event.preventDefault(); focusSelection(current); return; }
+    if (editing) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
+    else if (mode === 'edit' && event.key.toLowerCase() === 'v' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault(); setNoteEntry(false);
+    }
+    else if (mode === 'edit' && event.key.toLowerCase() === 'n' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+      event.preventDefault(); toggleNoteEntry();
+    }
+    else if (mode === 'edit' && !range && event.key.toLowerCase() === 'r' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+      event.preventDefault(); toggleRest();
+    }
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); transpose(event.key === 'ArrowUp' ? 1 : -1); }
+    else if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); removeNote(); }
+    else if (event.code === 'Space' && !(event.target instanceof Element && event.target.closest('button, [role="button"]'))) { event.preventDefault(); playScore(); }
+  });
+  useEffect(() => {
+    const shortcuts = (event: KeyboardEvent) => handleShortcut(event);
     window.addEventListener('keydown', shortcuts);
     return () => window.removeEventListener('keydown', shortcuts);
-  });
+  }, []);
 
   const TrackIcon = trackIcons[track.instrument];
   const saveLabel = saveStatus.phase === 'loading' ? '正在读取项目' : saveStatus.phase === 'pending'
@@ -845,17 +884,19 @@ export default function App() {
       <main className="main-editor">
         <div className="transport-toolbar">
           <div className="transport-controls">
-            <IconButton label={t('返回开头')} onClick={() => { playback.stop(true); selectBar(0); }}><SkipBack size={17}/></IconButton>
+            <IconButton label={t(range ? '返回选区开头' : '返回开头')} onClick={() => { resetTransport(); if (!range) selectBar(0); }}><SkipBack size={17}/></IconButton>
             <button className="play-button" aria-label={playback.loading ? t('取消加载') : playback.playing ? t('暂停乐谱') : t('播放乐谱')} onClick={playScore}>
               {playback.loading ? <Loader2 size={17} className="spin"/> : playback.playing ? <Pause size={17} fill="currentColor"/> : <Play size={17} fill="currentColor"/>}
             </button>
-            <IconButton label={t('停止播放')} onClick={() => playback.stop(true)}><Square size={15}/></IconButton>
-            <IconButton label={t('循环播放')} active={loop} onClick={() => { playback.stop(); setLoop(value => !value); }}><Repeat2 size={19}/></IconButton>
-            <IconButton label={t('节拍器')} active={metronome} onClick={() => { playback.stop(); setMetronome(value => !value); }}><Metronome size={18}/></IconButton>
+            <IconButton label={t('停止播放')} onClick={resetTransport}><Square size={15}/></IconButton>
+            <IconButton label={t(range ? '循环选区' : '循环播放')} active={loop} pressed={loop} onClick={() => { playback.stop(); setLoop(value => !value); }}><Repeat2 size={19}/></IconButton>
+            <IconButton label={t('节拍器')} active={metronome} pressed={metronome} onClick={() => { playback.stop(); setMetronome(value => !value); }}><Metronome size={18}/></IconButton>
           </div>
           <span className="separator"/>
           <label className="tempo-control">♩ <input aria-label={t('播放速度 BPM')} key={score.bpm} defaultValue={score.bpm} type="number" min="30" max="300"
             onBlur={event => commit({ ...score, bpm: Number(event.target.value) })} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}/><span>BPM</span></label>
+          {range && <span className="transport-range" title={t('播放所选小节')}>{range.startBar === range.endBar
+            ? t('第 {n} 小节', { n: range.startBar + 1 }) : t('第 {start}–{end} 小节', { start: range.startBar + 1, end: range.endBar + 1 })}</span>}
           <div className="transport-time"><span>{formatTime(playback.position / PPQ * 60 / score.bpm)}</span><span className="muted"> / {formatTime(totalTicks / PPQ * 60 / score.bpm)}</span></div>
         </div>
         {mode === 'edit' ? <div className="notation-toolbar" aria-label={t('乐谱编辑工具')}>
@@ -928,15 +969,17 @@ export default function App() {
           <div className="score-pagination"><IconButton label={t('上一小节')} disabled={current.bar === 0} onClick={() => selectBar(current.bar - 1)}><ChevronLeft size={17}/></IconButton>
             <span>{current.bar + 1} / {barCount(score)}</span><IconButton label={t('下一小节')} disabled={current.bar === barCount(score) - 1} onClick={() => selectBar(current.bar + 1)}><ChevronRight size={17}/></IconButton></div>
         </div>
-        <input className="playback-seek" type="range" aria-label={t('播放进度')} min="0" max={totalTicks} step={1} value={Math.min(totalTicks, playback.position)}
-          onChange={event => { playback.stop(); playback.seek(Number(event.target.value)); }}/>
+        <input className="playback-seek" type="range" aria-label={t('播放进度')} min={transportWindow.start} max={transportWindow.end} step={1}
+          value={Math.max(transportWindow.start, Math.min(transportWindow.end, playback.position))}
+          onChange={event => { playback.stop(); stopProposal(); playback.seek(Number(event.target.value)); }}/>
       </main>
       <CodexDock key={projectEpoch} score={score} selection={current} range={range} materials={materials} attached={attached} turns={conversation} setTurns={setConversation}
         session={codexSession} setSession={setCodexSession} sourceReferences={sourceReferences} setSourceReferences={setSourceReferences}
         onAttach={() => materialInput.current?.click()} onToggleAttachment={toggleAttachment} onRecord={() => void toggleRecord()} recording={recording}
-        onApply={commit} selectionPanel={selectionPanel} scorePanel={scorePanel} materialsPanel={materialPanel}/>
+        onApply={commit} onAudition={playProposal} activeAudition={activeAudition} onStopAudition={stopProposal}
+        selectionPanel={selectionPanel} scorePanel={scorePanel} materialsPanel={materialPanel}/>
     </div>
-    {(error || playback.error) && <div className="toast" role="alert" onClick={() => setError('')}>{t(error || playback.error)}<button onClick={() => setError('')} aria-label={t('关闭提示')}>×</button></div>}
+    {error && <div className="toast" role="alert" onClick={() => setError('')}>{t(error)}<button onClick={() => setError('')} aria-label={t('关闭提示')}>×</button></div>}
     <footer className="app-footer"><span><Library size={14}/> {quantity(language, score.tracks.length, '音轨', 'track')} · {quantity(language, barCount(score), '小节', 'measure')}</span><span>{score.key} · {score.meter}</span>
       <span className="footer-separator"/><span><Minus size={13}/><input type="range" min="80" max="140" value={zoom}
         aria-label={t('缩放比例')} onChange={event => setZoom(Number(event.target.value))}/><Plus size={13}/></span><span>{zoom}%</span>
