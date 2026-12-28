@@ -1,4 +1,5 @@
 import { Clock, FileMusic, FolderOpen, Plus, X } from 'lucide-react';
+import type { ReactNode } from 'react';
 import type { RecentProject, RecoveryInfo } from '../project/storage';
 import { usePreferences } from '../preferences';
 import { scoreTitleLabel } from '../music/score';
@@ -10,6 +11,7 @@ interface Props {
   ready: boolean;
   busy: boolean;
   integratedTitlebar: boolean;
+  waveContext?: ReactNode;
   onNew: () => void;
   onOpen: () => void;
   onOpenRecent: (path: string) => void;
@@ -18,7 +20,7 @@ interface Props {
 }
 
 export default function WelcomeScreen({ recentProjects, recovery, ready, busy, integratedTitlebar,
-  onNew, onOpen, onOpenRecent, onRemoveRecent, onRecover }: Props) {
+  waveContext, onNew, onOpen, onOpenRecent, onRemoveRecent, onRecover }: Props) {
   const { t } = usePreferences();
   const disabled = !ready || busy;
   const separateDraft = recovery?.dirty && !recentProjects.some(project => project.path === recovery.file?.path);
@@ -26,7 +28,8 @@ export default function WelcomeScreen({ recentProjects, recovery, ready, busy, i
     <div className="welcome-titlebar" data-tauri-drag-region={integratedTitlebar ? 'deep' : undefined}>
       <PreferencesButton/>
     </div>
-    <main className="welcome-content">
+    <main className={'welcome-content' + (waveContext ? ' with-wave-cue' : '')}>
+      {waveContext}
       <section className="welcome-actions" aria-label={t('项目操作')}>
         <div className="welcome-brand"><img src="/icon.png" width={56} height={56} alt=""/>
           <div><h1>Rhythm</h1><p>Music Co-Editor</p></div>

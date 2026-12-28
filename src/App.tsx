@@ -7,7 +7,7 @@ import {
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { message as dialogMessage } from '@tauri-apps/plugin-dialog';
 import Staff from './music/Staff';
-import { audition, usePlayback } from './music/playback';
+import { audition, usePlayback, WAVE_SAMPLE_RATE } from './music/playback';
 import { useMaterialPlayback } from './music/materialPlayback';
 import { observeAudioOutputChanges } from './music/audioOutput';
 import { midiFile, musicXml } from './music/export';
@@ -22,8 +22,10 @@ import { initialProject, newCodexSession, readStartupProject, readMaterial, save
   openProjectDocument, openRecentProject, readWelcomeState, recoverProjectDraft, forgetRecentProject, encodeProject, projectFileName,
   type RecentProject, type RecoveryInfo, type Material, type Project, type ProjectWorkspace } from './project/storage';
 import { ProjectPersistence, type SaveStatus } from './project/persistence';
+import { exportWaveAudio, loadWaveReference, readWaveLaunch, waveBarRange, type WaveLaunch } from './project/waveAudio';
 import CodexDock from './components/CodexDock';
 import WelcomeScreen from './components/WelcomeScreen';
+import WaveCuePanel from './components/WaveCuePanel';
 import PreferencesButton from './components/PreferencesButton';
 import { useNativeTitlebar } from './components/nativeTitlebar';
 import { desktop, type ChatTurn, type SourceReference } from './codex/client';
@@ -37,6 +39,7 @@ const durationButtons = [
 ];
 const trackIcons = { piano: Piano, guitar: Guitar, drums: Drum };
 const colors = { piano: 'blue', guitar: 'ochre', drums: 'plum' };
+const wavePreviewId = 'wave-reference';
 interface History { past: Score[]; score: Score; future: Score[] }
 function initialSelection(score: Score): Selection { return { trackId: score.tracks[0].id, bar: 0, start: 0 }; }
 function defaultPitch(track: Track) {
@@ -86,6 +89,12 @@ export default function App() {
   const rangeAnchor = useRef<Selection | null>(null);
   const [ready, setReady] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [waveLaunch, setWaveLaunch] = useState<WaveLaunch>({ kind: 'standalone' });
+  const [waveExporting, setWaveExporting] = useState(false);
+  const [waveManifest, setWaveManifest] = useState<string | null>(null);
+  const [wavePreviewLoading, setWavePreviewLoading] = useState(false);
+  const wavePreviewPending = useRef(false);
+  const wavePreviewUrl = useRef<string | null>(null);
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>([]);
   const [recovery, setRecovery] = useState<RecoveryInfo | null>(null);
   const [changingProject, setChangingProject] = useState(false);
@@ -151,20 +160,26 @@ export default function App() {
   }), [playback.outputChanged, materialPlayback.outputChanged]);
   useEffect(() => {
     let alive = true;
-    readStartupProject(t).then(({ workspace, recentProjects, recovery, warning }) => {
+    async function start() {
+      const launch = await readWaveLaunch();
+      const { workspace, recentProjects, recovery, warning } = launch.kind === 'standalone'
+        ? await readStartupProject(t) : { ...await readWelcomeState(), workspace: null };
       if (!alive) return;
+      setWaveLaunch(launch);
       setRecentProjects(recentProjects);
       setRecovery(recovery);
       if (workspace) loadWorkspace(workspace, true);
       if (warning) setError(warning);
       setReady(true);
-    }).catch(failure => {
+    }
+    void start().catch(failure => {
       if (!alive) return;
       setError('读取本地项目失败：' + message(failure));
       setReady(true);
     });
     return () => { alive = false; };
   }, []);
+  useEffect(() => () => { if (wavePreviewUrl.current) URL.revokeObjectURL(wavePreviewUrl.current); }, []);
   useLayoutEffect(() => { if (ready && editorOpen) persistence.update(project); }, [ready, editorOpen, project, persistence]);
   useEffect(() => {
     if (saveStatus.phase === 'error' && saveStatus.detail) setError(saveStatus.detail);
@@ -381,6 +396,21 @@ export default function App() {
     playback.stop();
     materialPlayback.play(material);
   }
+  async function playWaveReference() {
+    if (materialPlaying === wavePreviewId) { stopMaterial(); return; }
+    if (wavePreviewPending.current) return;
+    wavePreviewPending.current = true;
+    setWavePreviewLoading(true);
+    try {
+      wavePreviewUrl.current ??= await loadWaveReference();
+      playback.stop();
+      materialPlayback.play({ id: wavePreviewId, dataUrl: wavePreviewUrl.current });
+    } catch (failure) { setError('无法读取 Wave 参考混音：' + message(failure)); }
+    finally {
+      wavePreviewPending.current = false;
+      setWavePreviewLoading(false);
+    }
+  }
   async function ingest(files: File[]) {
     try {
       const imported = await Promise.all(files.map(readMaterial));
@@ -432,10 +462,11 @@ export default function App() {
   }
   function loadWorkspace(workspace: ProjectWorkspace, starting = false) {
     const { project } = workspace;
-    persistence.reset(workspace);
+    persistence.reset(waveLaunch.kind !== 'standalone' && workspace.file ? { ...workspace, file: null, dirty: true } : workspace);
     if (!starting) { playback.stop(true); stopMaterial(); }
     setHistory({ past: [], score: project.score, future: [] });
     setMaterials(project.materials);
+    setWaveManifest(null);
     setConversation(project.conversation ?? []);
     setCodexSession(project.codexSession ?? newCodexSession());
     setSourceReferences(project.sourceReferences ?? []);
@@ -509,7 +540,10 @@ export default function App() {
   }
   function newProject() {
     return transitionProject(async () => {
-      if (await canSwitchProject()) loadWorkspace({ project: validateProject({ version: 1, score: blankScore(t), materials: [] }), file: null, dirty: false });
+      if (!await canSwitchProject()) return;
+      const next = blankScore(t);
+      if (waveLaunch.kind === 'task') next.title = waveLaunch.request.title.trim().slice(0, 200).replace(/[\uD800-\uDBFF]$/, '');
+      loadWorkspace({ project: validateProject({ version: 1, score: next, materials: [] }), file: null, dirty: false });
     });
   }
   async function loadProjectPath(path: string) {
@@ -549,6 +583,7 @@ export default function App() {
       setMenu(null);
       persistence.suspend();
       setEditorOpen(false);
+      setWaveManifest(null);
       const welcome = await readWelcomeState();
       setRecentProjects(welcome.recentProjects);
       setRecovery(welcome.recovery);
@@ -573,6 +608,19 @@ export default function App() {
       const contents = format === 'musicxml' ? musicXml(score) : midiFile(score);
       await saveFile(score.title, format, format === 'musicxml' ? 'application/vnd.recordare.musicxml+xml' : 'audio/midi', contents);
     } catch (failure) { setError('导出失败：' + message(failure)); }
+  }
+  function sendToWave() {
+    setMenu(null);
+    if (!desktop || waveLaunch.kind === 'invalid') return;
+    return transitionProject(async () => {
+      setWaveExporting(true);
+      setError('');
+      try {
+        const manifest = await exportWaveAudio(score, range, waveLaunch.kind === 'task', t);
+        if (manifest) setWaveManifest(manifest);
+      } catch (failure) { setError('Wave 分轨导出失败：' + message(failure)); }
+      finally { setWaveExporting(false); }
+    });
   }
 
   useEffect(() => {
@@ -684,11 +732,22 @@ export default function App() {
   </div>;
 
   const projectPicker = <input hidden type="file" accept=".rhythm,.json,.musicxml,.xml" ref={projectInput} onChange={event => void openProject(event)}/>;
+  const waveRange = waveLaunch.kind === 'task' && editorOpen ? waveBarRange(score, range) : null;
+  const cueFrames = waveLaunch.kind === 'task' ? (waveLaunch.request.end_ms - waveLaunch.request.start_ms) * WAVE_SAMPLE_RATE / 1000 : 0;
+  const waveContext = waveLaunch.kind !== 'standalone' && <WaveCuePanel launch={waveLaunch} manifest={waveManifest}
+    preview={wavePreviewLoading ? 'loading' : materialPlaying === wavePreviewId ? 'playing' : 'idle'} onPreview={() => void playWaveReference()}
+    exportAction={waveRange ? {
+      bars: waveRange.count === 1 ? t('第 {n} 小节', { n: waveRange.firstBar + 1 })
+        : t('第 {start}–{end} 小节', { start: waveRange.firstBar + 1, end: waveRange.firstBar + waveRange.count }),
+      adjustment: cueFrames > waveRange.frames ? t('末尾补静音至 Wave 片段时长')
+        : cueFrames < waveRange.frames ? t('截齐至 Wave 片段末尾') : '',
+      disabled: changingProject || !score.tracks.some(item => !item.muted), busy: waveExporting, onExport: () => void sendToWave(),
+    } : undefined}/>;
   if (!editorOpen) return <div className="app-shell">
     {projectPicker}
     <WelcomeScreen recentProjects={recentProjects} recovery={recovery} ready={ready} busy={changingProject}
       integratedTitlebar={titlebar.integrated} onNew={() => void newProject()} onOpen={() => void chooseOpenProject()}
-      onOpenRecent={path => void openRecent(path)} onRemoveRecent={path => void removeRecent(path)}
+      waveContext={waveContext} onOpenRecent={path => void openRecent(path)} onRemoveRecent={path => void removeRecent(path)}
       onRecover={() => void transitionProject(loadRecoveredDraft)}/>
     {error && <div className="toast" role="alert" onClick={() => setError('')}>{t(error)}<button onClick={() => setError('')} aria-label={t('关闭提示')}>×</button></div>}
   </div>;
@@ -718,13 +777,16 @@ export default function App() {
         <IconButton label={t('打开项目')} disabled={!ready || changingProject} onClick={() => void chooseOpenProject()}><FolderOpen size={19}/></IconButton>
         <span className="separator"/>
         <div className="menu-anchor"><button className="text-button" aria-expanded={menu === 'export'} onClick={() => setMenu(menu === 'export' ? null : 'export')}><Download size={17}/> {t('导出')} <ChevronDown size={13}/></button>
-          {menu === 'export' && <div className="popup-menu right"><button onClick={() => void exportScore('musicxml')}>{t('MusicXML 乐谱')}</button><button onClick={() => void exportScore('mid')}>{t('MIDI 文件')}</button><button onClick={() => { setMenu(null); void saveProject(true); }}>{t('另存为 Rhythm 项目')}</button></div>}
+          {menu === 'export' && <div className="popup-menu right"><button onClick={() => void exportScore('musicxml')}>{t('MusicXML 乐谱')}</button><button onClick={() => void exportScore('mid')}>{t('MIDI 文件')}</button>
+            {desktop && waveLaunch.kind !== 'invalid' && <button disabled={changingProject} onClick={() => void sendToWave()}>{t('送往 Wave')}</button>}
+            <button onClick={() => { setMenu(null); void saveProject(true); }}>{t('另存为 Rhythm 项目')}</button></div>}
         </div>
         <PreferencesButton/>
         <button type="button" className="icon-button close-project-button" aria-label={t('关闭项目')} title={t('关闭项目')}
           disabled={!ready || changingProject} onClick={() => void closeProject()}><CircleX size={17}/></button>
       </div>
     </header>
+    {waveContext}
     <div className={'workspace' + (leftOpen ? '' : ' left-collapsed') + (rightOpen ? '' : ' right-collapsed')} onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
       onDrop={event => { event.preventDefault(); if (event.dataTransfer.files.length) void ingest(Array.from(event.dataTransfer.files)); }}>
       <aside className="left-sidebar" aria-label={t('项目结构')}>
@@ -878,6 +940,8 @@ export default function App() {
     <footer className="app-footer"><span><Library size={14}/> {quantity(language, score.tracks.length, '音轨', 'track')} · {quantity(language, barCount(score), '小节', 'measure')}</span><span>{score.key} · {score.meter}</span>
       <span className="footer-separator"/><span><Minus size={13}/><input type="range" min="80" max="140" value={zoom}
         aria-label={t('缩放比例')} onChange={event => setZoom(Number(event.target.value))}/><Plus size={13}/></span><span>{zoom}%</span>
-      <button onClick={() => setZoom(100)}>{t('适应')}</button><span className="footer-spacer"/><span className="save-status" role="status" title={saveStatus.detail ? t(saveStatus.detail) : saveStatus.file?.path}><span className={'saved-dot ' + saveStatus.phase}/>{t(saveLabel)}</span><strong>RHYTHM v0.1.0</strong></footer>
+      <button onClick={() => setZoom(100)}>{t('适应')}</button><span className="footer-spacer"/>
+      {waveLaunch.kind === 'standalone' && (waveExporting || waveManifest) && <span className="wave-export-status" role="status" title={waveManifest ?? undefined}>{t(waveExporting ? '正在导出分轨…' : 'Wave 分轨包已导出')}</span>}
+      <span className="save-status" role="status" title={saveStatus.detail ? t(saveStatus.detail) : saveStatus.file?.path}><span className={'saved-dot ' + saveStatus.phase}/>{t(saveLabel)}</span><strong>RHYTHM v0.1.0</strong></footer>
   </div>;
 }

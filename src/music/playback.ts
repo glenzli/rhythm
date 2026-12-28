@@ -8,6 +8,8 @@ interface Bank { samples: Sample[] }
 let decoder: OfflineAudioContext | undefined;
 let bankPromise: Promise<Bank> | undefined;
 const buffers = new Map<string, Promise<AudioBuffer>>();
+const scoreGain = .75;
+export const WAVE_SAMPLE_RATE = 48_000;
 
 const sampleBase = () => new URL('samples/', document.baseURI);
 function fetchBank() {
@@ -50,7 +52,7 @@ export function scoreSounds(score: Score): SoundEvent[] {
   ));
 }
 
-function schedule(ctx: AudioContext, destination: AudioNode, buffer: AudioBuffer, sample: Sample,
+function schedule(ctx: BaseAudioContext, destination: AudioNode, buffer: AudioBuffer, sample: Sample,
   pitch: number, at: number, duration: number, level: number, elapsed = 0) {
   const rate = 2 ** ((pitch - sample.midi) / 12);
   const bufferOffset = elapsed * rate;
@@ -96,6 +98,34 @@ interface PlaybackGraph {
   stateChanged: () => void;
 }
 interface PreparedSound { event: SoundEvent; sample: Sample; buffer: AudioBuffer }
+
+function prepareSounds(bank: Bank, events: SoundEvent[]): Promise<PreparedSound[]> {
+  return Promise.all(events.map(async event => {
+    const sample = sampleFor(bank, event.instrument, event.pitch);
+    return { event, sample, buffer: await getBuffer(sample) };
+  }));
+}
+
+export async function renderWaveStem(score: Score, frames: number): Promise<AudioBuffer> {
+  const ctx = new OfflineAudioContext(2, frames, WAVE_SAMPLE_RATE);
+  const secondsPerTick = 60 / score.bpm / PPQ;
+  const end = frames / WAVE_SAMPLE_RATE;
+  const events = scoreSounds(score).filter(event => event.tick * secondsPerTick < end);
+  if (events.length) {
+    const samples = await prepareSounds(await fetchBank(), events);
+    const bus = ctx.createGain();
+    // Use the playback level and note envelopes. Wave mixes the individual stems.
+    bus.gain.value = scoreGain;
+    bus.gain.setValueAtTime(scoreGain, Math.max(0, end - .005));
+    bus.gain.linearRampToValueAtTime(0, end);
+    bus.connect(ctx.destination);
+    for (const { event, sample, buffer } of samples) {
+      schedule(ctx, bus, buffer, sample, event.pitch, event.tick * secondsPerTick,
+        event.duration * secondsPerTick, event.level);
+    }
+  }
+  return ctx.startRendering();
+}
 
 export function usePlayback() {
   const [playing, setPlaying] = useState(false);
@@ -186,10 +216,7 @@ export function usePlayback() {
     async function prepare() {
       const bank = await fetchBank();
       const clickSample = metronome ? sampleFor(bank, 'drums', 42) : undefined;
-      const notes = Promise.all(scoreSounds(score).map(async event => {
-        const sample = sampleFor(bank, event.instrument, event.pitch);
-        return { event, sample, buffer: await getBuffer(sample) };
-      }));
+      const notes = prepareSounds(bank, scoreSounds(score));
       if (!clickSample) return notes;
 
       const [sounds, buffer] = await Promise.all([notes, getBuffer(clickSample)]);
@@ -221,7 +248,7 @@ export function usePlayback() {
         const ctx = isCurrentAudioContext(initialContext) ? initialContext : await audioContext();
         if (!isCurrent()) return;
         const bus = ctx.createGain();
-        bus.gain.value = .75;
+        bus.gain.value = scoreGain;
         const compressor = ctx.createDynamicsCompressor();
         compressor.threshold.value = -12;
         bus.connect(compressor);

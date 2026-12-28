@@ -11,13 +11,31 @@ mod codex_music_tools;
 mod project_io;
 mod score_draft;
 mod titlebar;
+mod wave_audio;
 
 use tauri::Manager;
 
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--wave-capabilities") {
+        print!("{{\"wave_rhythm_cue\":1}}");
+        return;
+    }
+    let wave = wave_audio::Launch::from_args(&args);
+    let mut context = tauri::generate_context!();
+    if wave.is_task() {
+        for window in &mut context.config_mut().app.windows {
+            // A cue opens its own nonpersistent WKWebView store, including its
+            // IndexedDB drafts. Normal Rhythm instances keep their own store.
+            window.incognito = true;
+            window.title.push_str(" · Wave");
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(codex::Jobs::default())
+        .manage(wave)
+        .manage(wave_audio::Exports::default())
         .setup(|app| {
             audio_output::watch(app.handle());
             Ok(())
@@ -29,9 +47,15 @@ fn main() {
             codex::codex_models,
             codex::codex_chat,
             codex::cancel_codex,
-            titlebar::align_native_titlebar
+            titlebar::align_native_titlebar,
+            wave_audio::read_wave_launch,
+            wave_audio::read_wave_reference,
+            wave_audio::begin_wave_export,
+            wave_audio::write_wave_chunk,
+            wave_audio::finish_wave_export,
+            wave_audio::abort_wave_export
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Rhythm failed to start")
         .run(|app, event| {
             // On macOS Quit can bypass the window's normal close request.
