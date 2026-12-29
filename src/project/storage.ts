@@ -4,6 +4,7 @@ import { exampleScore, id, MAX_BARS, meters, validateScore, type Score } from '.
 import type { ChatTurn, CodexSession, SourceReference } from '../codex/client';
 import { importMusicXml } from '../music/import';
 import { importMidi, isMidiFile, MAX_MIDI_BYTES } from '../music/midiImport';
+import { validSourceAnchors } from '../music/sourceAlignment';
 import { translator, type Translate } from '../i18n';
 
 const originalLabels = translator('zh-CN');
@@ -59,12 +60,14 @@ export function validateProject(value: unknown): Project {
     : newCodexSession();
   const sourceReferences = Array.isArray(project.sourceReferences) ? project.sourceReferences.filter(reference =>
     reference && project.materials.some(material => material.id === reference.materialId)
-    && typeof reference.sourceFingerprint === 'string' && /^[0-9a-f]{64}$/.test(reference.sourceFingerprint)
+    && (reference.manual === true || (reference.manual === undefined && typeof reference.sourceFingerprint === 'string'
+      && /^[0-9a-f]{64}$/.test(reference.sourceFingerprint)))
     && Number.isInteger(reference.startBar) && reference.startBar >= 0 && reference.startBar < MAX_BARS
     && Number.isInteger(reference.barCount) && reference.barCount > 0 && reference.startBar + reference.barCount <= MAX_BARS
     && Number.isFinite(reference.sourceStartSeconds) && reference.sourceStartSeconds >= 0
     && Number.isFinite(reference.sourceEndSeconds) && reference.sourceEndSeconds > reference.sourceStartSeconds
-    && Number.isFinite(reference.bpm) && reference.bpm > 0 && meters.includes(reference.meter)).slice(-256) : [];
+    && Number.isFinite(reference.bpm) && reference.bpm > 0 && meters.includes(reference.meter)
+    && validSourceAnchors(reference)).slice(-256) : [];
   return { version: 1, score: validateScore(project.score), materials: project.materials, codexSession, sourceReferences,
     conversation: conversation.map(turn => turn.reply || turn.error ? turn : { ...turn, error: '此轮会话在关闭项目时未完成' }) };
 }

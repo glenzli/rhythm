@@ -36,4 +36,9 @@ describe('PCM clipping check', () => {
     expect(inspectPcm(pcm, .5)).toEqual({ peak: .375, clippedSamples: 0 });
     expect(inspectPcm(pcm)).toEqual({ peak: .75, clippedSamples: 0 });
   });
+
+  it('excludes preroll from an exported block’s peak and clipping count', () => {
+    const pcm = audio([2, .5, -.75], [-3, 1.25, -.5]);
+    expect(inspectPcm(pcm, 1, 1)).toEqual({ peak: 1.25, clippedSamples: 1 });
+  });
 });

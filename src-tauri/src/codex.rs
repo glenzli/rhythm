@@ -23,17 +23,20 @@ use tokio::{
 const TIMEOUT: Duration = Duration::from_secs(240);
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
+const INLINE_SCORE_BYTES: usize = 24 * 1024;
+const EXCERPT_BARS: usize = 8;
 const INSTRUCTIONS: &str = r#"You are Rhythm's music score co-editor. Reply in the user's language. If it is ambiguous, use scoreContext.interfaceLanguage when present.
 Each user turn supplies the authoritative CURRENT editable score (including applied proposals and manual edits), the current selection, available project recordings, and the latest userRequest. This is a continuation of the same composition. Historical scores, private drafts and unaccepted proposals in the thread or restored conversation are context only. Preserve current musical content and user requirements. The latest explicit user instruction takes precedence when requirements change.
+When scoreContext.scoreExcerpt is present, score contains the current whole-score metadata and track IDs, and scoreExcerpt contains the current measures for its zero-based startBar and barCount. Read other bars with rhythm_read_draft before making note-specific edits there. The private draft always starts from the complete current score. The excerpt does not constrain which bars a tool can read.
 Interpret the user's intent before choosing tools. For ordinary score edits, simplification, arrangement, harmony or style changes, start from the existing score and work on the requested notes, tracks or bars. Selecting a recording makes it available as a reference; it does not request transcription. Inspect the source only when the request needs its acoustic evidence. For local corrections compare the relevant bars with the corresponding recording intervals, reusing known timing and cached evidence. Re-establish global timing or transcribe the whole piece only when necessary for the requested task. Keep independently timed piano hands and preserve the requested melody, rhythm, harmony and other tracks. If the target scope is 'auto', the supplied selection is the default focus; an explicit user request for a different passage or the whole score determines the intended scope. If the target scope is 'range', the selected tracks and inclusive zero-based bar interval define the edit boundary. A whole-score target makes all bars eligible; make only necessary changes.
 Use only the explicitly provided Rhythm tools. Read or edit the private draft starting from the current score each turn. Each measure replacement uses exact track IDs and zero-based bar indices. Notes have start and duration in ticks (480 ticks per quarter note). Allowed durations: 120, 240, 360, 480, 720, 960, 1440, 1920. Starts are multiples of 120 ticks; gaps represent rests. Notes in the same voice must be sorted by start and must fit the measure without overlap. Voices 1 and 2 on one staff can overlap. A score event without voice uses voice 1. Chords share one event, up to six pitches. Velocities are integers from 1 to 127 in the same order as pitches. Use null to preserve the velocities of matched pitches and use 84 for new pitches. Preserve untouched events across both voices when replacing a measure. Two tracks of the same piano or electric-piano instrument sharing pianoPair are the right (treble) and left (bass) hand of one keyboard. MIDI pitch ranges by instrument: piano 21–108, electric-piano 33–96, guitar (nylon) 40–83, steel-guitar 40–84, clean-guitar 40–85, electric-bass 28–55, cello 36–77, strings 36–91, flute 60–96, pad 36–96, marimba 41–96. Drum pitches are 36 kick, 38 snare, 42 closed hat, 45 low tom, 46 open hat, 49 crash, 50 high tom and 51 ride. Meters: 4/4, 3/4, 2/4, 6/8; keys: Cb, Gb, Db, Ab, Eb, Bb, F, C, G, D, A, E, B, F#, C#, Abm, Ebm, Bbm, Fm, Cm, Gm, Dm, Am, Em, Bm, F#m, C#m, G#m, D#m, A#m. Set meter, key, title or bpm to null to keep the current values. bpm is the initial quarter-note tempo. tempoChanges is the complete ordered list of later {tick, bpm} marks with absolute score ticks, or null to retain it. Only change it for explicit timing work on the whole score. appendBars extends all tracks up to 256 total bars. Never claim a proposal has been applied.
-The scoreContext.previousDraftProposal, when non-null, is an exact pending candidate for this baseline. If the user wants to refine it before deciding whether to apply it, stage it with rhythm_edit_draft first, then make the additional edits. For an independent edit, start from the current score. When the staged draft has the intended edits return useDraft=true, proposal=null. A direct minimal proposal with useDraft=false is also supported; return null for analysis or discussion only.
+The scoreContext.previousDraftProposal, when non-null, is pending work safe to stage on the current baseline and within the current edit scope. The proposalStates entries can list matchedBars already present in the current score and conflictBars with independent edits, using zero-based bar numbers. When target.scope is 'revision', the user chose to revise this pending draft. Only the exact {trackId, bar} pairs in target.measures are editable. Stage the supplied pending changes and make the requested edits within those pairs. Preserve all other measures, including adopted measures, and keep score-wide settings unchanged. For a refinement in other scopes, stage the pending changes with rhythm_edit_draft, then make the requested edits. For an independent edit, start from the current score. When the staged draft has the intended edits return useDraft=true, proposal=null. A direct minimal proposal with useDraft=false is also supported; return null for analysis or discussion only.
 Return workingNotes as a concise updated project-conversation note (or null to retain the previous note). Keep enduring user-stated editing requirements, source/alignment decisions and relevant unresolved uncertainties for later turns and reopening. Record decisions accurately and distinguish tentative findings. Do not repeat the entire score or conversation. The user controls application of each proposal."#;
 
 const AUDIO_INSTRUCTIONS: &str = r#"
 The current scoreContext.attachments lists the project's recordings, their stable material IDs, latest 1-based audioIndex, selection hints, and cached acoustic intervals. Use the CURRENT audioIndex for tools. Audio is delivered on demand only, with numeric evidence and visual or playable clips when supported by the selected model. Do not claim listening to clips that were not supplied. An attachment selection indicates a preferred reference, not a request to analyze it.
-For a new transcription or when global time is genuinely uncertain, rhythm_audio_overview measures duration, pulse candidates and phase. Confirm beat level, meter and downbeat before changing musical time. For local correction or alignment, use existing sourceReferences and cachedEvidence; sourceReferences describe past comparison intervals and their score timing, not a guarantee of correctness or of an applied proposal. Use relevant exact intervals (up to 24 seconds) with rhythm_analyze_segment. The source times are absolute seconds. Existing analyzed intervals can be retrieved without another spectral analysis. Consider harmonics, overlapping instruments, fast attacks and sustained notes. Avoid rechecking unrelated bars when editing or simplifying the score.
-Use rhythm_compare_draft when the user requests fidelity to the original or needs a local acoustic check. Compare the current private draft with the aligned source interval using the supplied sourceStartSeconds. It recomputes draft diagnostics against cached source evidence; consider actual clips and diagnostics, revise and compare again where needed. For new transcription, stage and compare the relevant draft wherever local analysis is available. Preserve previously verified sections. For creative simplification and other score-only editing, use the current notation and omit audio calls unless they answer a concrete uncertainty. Report meaningful uncertainty in pitch, timing, harmony or incomplete coverage. No tools may edit the saved project directly.
+For a new transcription or when global time is genuinely uncertain, rhythm_audio_overview measures duration, pulse candidates and phase. Confirm beat level, meter and downbeat before changing musical time. For local correction or alignment, use existing sourceReferences and cachedEvidence. Prefer user-confirmed references marked manual, whose anchors give absolute recording seconds at bar offsets from startBar. Other references describe past comparison intervals and do not imply an applied proposal. Use relevant exact intervals (up to 24 seconds) with rhythm_analyze_segment. The source times are absolute seconds. Existing analyzed intervals can be retrieved without another spectral analysis. Consider harmonics, overlapping instruments, fast attacks and sustained notes. Avoid rechecking unrelated bars when editing or simplifying the score.
+Use rhythm_compare_draft when the user requests fidelity to the original or needs a local acoustic check. Compare the current private draft with the aligned source interval. Pass both sourceStartSeconds and sourceEndSeconds when a manual alignment locates both boundaries. If the recording drifts across several anchors, compare shorter anchored passages. The tool recomputes draft diagnostics against cached source evidence; consider actual clips and diagnostics, revise and compare again where needed. For new transcription, stage and compare the relevant draft wherever local analysis is available. Preserve previously verified sections. For creative simplification and other score-only editing, use the current notation and omit audio calls unless they answer a concrete uncertainty. Report meaningful uncertainty in pitch, timing, harmony or incomplete coverage. No tools may edit the saved project directly.
 "#;
 
 #[derive(Default)]
@@ -360,6 +363,64 @@ pub async fn codex_models() -> Result<Value, String> {
         .map_err(|_| "连接 Codex 超时")?
 }
 
+fn model_score_excerpt(score: &Value, target: &Value) -> Option<(Value, Value)> {
+    if serde_json::to_vec(score).ok()?.len() <= INLINE_SCORE_BYTES {
+        return None;
+    }
+    let tracks = score["tracks"].as_array()?;
+    let bar_count = tracks.first()?["measures"].as_array()?.len();
+    let focus = match target["scope"].as_str() {
+        Some("range") => target["startBar"].as_u64(),
+        Some("revision") => target["measures"]
+            .as_array()?
+            .iter()
+            .filter_map(|measure| measure["bar"].as_u64())
+            .min(),
+        Some("auto") => target["bar"].as_u64(),
+        _ => None,
+    }
+    .and_then(|bar| usize::try_from(bar).ok())
+    .unwrap_or(0);
+    let start = focus
+        .saturating_sub(1)
+        .min(bar_count.saturating_sub(EXCERPT_BARS));
+    let mut count = EXCERPT_BARS.min(bar_count.checked_sub(start)?);
+    let mut summary: serde_json::Map<_, _> = score
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.as_str() != "tracks")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let track_summaries: Option<Vec<_>> = tracks
+        .iter()
+        .map(|track| {
+            let fields: serde_json::Map<_, _> = track
+                .as_object()?
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "measures" | "pedal"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            Some(Value::Object(fields))
+        })
+        .collect();
+    summary.insert("tracks".into(), json!(track_summaries?));
+    summary.insert("barCount".into(), json!(bar_count));
+    loop {
+        let excerpt_tracks: Option<Vec<_>> = tracks
+            .iter()
+            .map(|track| {
+                let measures = track["measures"].as_array()?.get(start..start + count)?;
+                Some(json!({"id":track["id"],"measures":measures}))
+            })
+            .collect();
+        let excerpt = json!({"startBar":start,"barCount":count,"tracks":excerpt_tracks?});
+        if count <= 1 || serde_json::to_vec(&excerpt).ok()?.len() <= INLINE_SCORE_BYTES {
+            return Some((Value::Object(summary), excerpt));
+        }
+        count -= 1;
+    }
+}
+
 async fn chat(
     request: &ChatRequest,
     app: Option<AppHandle>,
@@ -410,22 +471,40 @@ async fn chat(
     let session = &mut native.session;
     session.max_message = MAX_MESSAGE.saturating_add(audio.encoded_bytes);
     let thread_id = native.thread_id.clone();
-    let mut context = request.context.clone();
-    let context = context.as_object_mut().ok_or("乐谱上下文无效")?;
-    // The server already has its actual previous turns when this thread is live.
-    // Send portable recovery history only on a new or restored native thread.
-    if continuing {
-        context.remove("conversationHistory");
+    // A live native thread already contains its previous turns.
+    let mut context: serde_json::Map<_, _> = request
+        .context
+        .as_object()
+        .ok_or("乐谱上下文无效")?
+        .iter()
+        .filter(|(key, _)| {
+            key.as_str() != "score" && !(continuing && key.as_str() == "conversationHistory")
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some((summary, excerpt)) = model_score_excerpt(score, &request.context["target"]) {
+        context.insert("score".into(), summary);
+        context.insert("scoreExcerpt".into(), excerpt);
+    } else {
+        context.insert("score".into(), score.clone());
     }
     if let Some(references) = context
         .get_mut("sourceReferences")
         .and_then(Value::as_array_mut)
     {
-        references.retain(|reference| {
-            metadata.iter().any(|material| {
-                material["materialId"] == reference["materialId"]
-                    && material["sourceFingerprint"] == reference["sourceFingerprint"]
-            })
+        references.retain_mut(|reference| {
+            let Some(material) = metadata
+                .iter()
+                .find(|material| material["materialId"] == reference["materialId"])
+            else {
+                return false;
+            };
+            if reference["manual"].as_bool() == Some(true) {
+                reference["sourceFingerprint"] = material["sourceFingerprint"].clone();
+                true
+            } else {
+                material["sourceFingerprint"] == reference["sourceFingerprint"]
+            }
         });
     }
     context.insert("attachments".into(), Value::Array(metadata));
@@ -687,6 +766,45 @@ pub fn cancel_codex(request_id: String, jobs: State<'_, Jobs>) {
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[test]
+    fn long_scores_inline_current_notes_near_the_target_and_keep_global_metadata() {
+        let mut score = json!({"title":"Review test", "bpm":108, "meter":"4/4", "key":"C",
+            "tempoChanges":[{"tick":64800,"bpm":117}],"tracks":[{"id":"piano","name":"Piano","measures":[[]]}]});
+        assert!(model_score_excerpt(&score, &json!({"scope":"score"})).is_none());
+        let events: Vec<_> = (0..16)
+            .map(|beat| json!({"start":beat*120,"duration":120,"pitches":[60]}))
+            .collect();
+        score["tracks"][0]["measures"] = json!(vec![events; 108]);
+        score["tracks"][0]["measures"][95][0]["pitches"] = json!([64]);
+        let (summary, excerpt) = model_score_excerpt(
+            &score,
+            &json!({"scope":"revision","measures":[
+                {"trackId":"piano","bar":97}, {"trackId":"piano","bar":95}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(summary["barCount"], 108);
+        assert_eq!(summary["tempoChanges"], score["tempoChanges"]);
+        assert_eq!(summary["tracks"][0]["id"], "piano");
+        assert!(summary["tracks"][0].get("measures").is_none());
+        assert_eq!(excerpt["startBar"], 94);
+        assert_eq!(
+            excerpt["tracks"][0]["measures"][1][0]["pitches"],
+            json!([64])
+        );
+        assert_eq!(
+            score["tracks"][0]["measures"].as_array().unwrap().len(),
+            108
+        );
+        assert!(
+            serde_json::to_vec(&json!([summary, excerpt]))
+                .unwrap()
+                .len()
+                * 2
+                < serde_json::to_vec(&score).unwrap().len()
+        );
+    }
 
     fn melody_wav(pitches: &[u8]) -> Vec<u8> {
         let sample_rate = 24_000_u32;

@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ReactNode, type SetStateAction } from 'react';
 import {
-  AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, CircleX, ClipboardPaste, Copy, Download, Drum, FileAudio, FileMusic,
+  AudioLines, AudioWaveform, Check, ChevronDown, ChevronLeft, ChevronRight, CircleX, ClipboardPaste, Copy, Download, Drum, FileAudio, FileMusic,
   FilePlus2, FolderOpen, Guitar, Library, ListMusic, Loader2, Metronome, Mic, Minus,
   Music, Music2, MousePointer2, Pause, Piano, Play, Plus, Redo2, Repeat2, Save, SkipBack, Square, Trash2, Undo2, Volume2, VolumeX, Wind,
 } from 'lucide-react';
@@ -10,10 +10,12 @@ import { audition, usePlayback, WAVE_SAMPLE_RATE } from './music/playback';
 import { formatPeak, safeMasterVolume, type PcmLevels } from './music/levels';
 import { copyMeasureRange, moveMeasureRange, moveSection, pasteMeasureRange, repeatSection, type MeasureClipboard } from './music/measureClipboard';
 import { playbackWindow, type BarSpan } from './music/playbackPlan';
+import { comparisonProposalScore } from './music/proposalReview';
 import { changeTempo, tempoTimeline } from './music/tempo';
 import { shapePassageVelocity, tieCandidate, toggleTie } from './music/passages';
 import { clearPedal, setPedalAt, unionPedal } from './music/pedal';
 import { useMaterialPlayback } from './music/materialPlayback';
+import { sourceAlignment } from './music/sourceAlignment';
 import { observeAudioOutputChanges } from './music/audioOutput';
 import { midiFile, musicXml } from './music/export';
 import {
@@ -27,7 +29,7 @@ import { initialProject, newCodexSession, readStartupProject, readMaterial, save
   openProjectDocument, openRecentProject, readBrowserProjectFile, readWelcomeState, recoverProjectDraft, forgetRecentProject, encodeProject, projectFileName,
   type RecentProject, type RecoveryInfo, type Material, type Project, type ProjectWorkspace } from './project/storage';
 import { ProjectPersistence, type SaveStatus } from './project/persistence';
-import { exportWavMix, exportWaveAudio, loadWaveReference, prepareWavMix, readWaveLaunch, waveBarRange, type WaveLaunch } from './project/waveAudio';
+import { exportWavMix, exportWaveAudio, inspectWavMix, loadWaveReference, readWaveLaunch, waveBarRange, type WaveLaunch } from './project/waveAudio';
 import CodexDock, { type ProposalAudition } from './components/CodexDock';
 import ArrangementView from './components/ArrangementView';
 import TrackMixer, { type MixerChange } from './components/TrackMixer';
@@ -39,8 +41,9 @@ import WelcomeScreen from './components/WelcomeScreen';
 import WaveCuePanel from './components/WaveCuePanel';
 import PreferencesButton from './components/PreferencesButton';
 import MidiRecordingDialog from './components/MidiRecordingDialog';
+import SourceComparison, { type ComparisonTarget, type ComparisonVariant } from './components/SourceComparison';
 import { useNativeTitlebar } from './components/nativeTitlebar';
-import { desktop, type ChatTurn, type SourceReference } from './codex/client';
+import { desktop, mergeSourceReferences, type ChatTurn, type SourceReference } from './codex/client';
 import { quantity, type Translate } from './i18n';
 import { usePreferences } from './preferences';
 
@@ -60,7 +63,7 @@ const colors = {
   cello: 'ochre', strings: 'ochre', flute: 'blue', pad: 'plum', marimba: 'plum', drums: 'plum',
 };
 const wavePreviewId = 'wave-reference';
-interface HistoryEntry { score: Score; references?: SourceReference[] }
+interface HistoryEntry { score: Score; references?: SourceReference[]; alignments?: SourceReference[] }
 interface History {
   past: HistoryEntry[];
   score: Score;
@@ -69,6 +72,12 @@ interface History {
   structureRevision: number;
 }
 type EditorMode = 'edit' | 'arrange' | 'listen';
+interface ComparisonRun {
+  variant: ComparisonVariant;
+  alignment: ReturnType<typeof sourceAlignment>;
+  proposalScale: number;
+  unsubscribe?: () => void;
+}
 
 function remapReferences(references: SourceReference[], order: readonly (number | null)[]) {
   return references.flatMap(reference => {
@@ -214,10 +223,13 @@ export default function App() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [waveLaunch, setWaveLaunch] = useState<WaveLaunch>({ kind: 'standalone' });
   const [waveExporting, setWaveExporting] = useState(false);
-  const [mixExporting, setMixExporting] = useState(false);
+  const [mixExportProgress, setMixExportProgress] = useState<number | null>(null);
   const [checkingMix, setCheckingMix] = useState(false);
   const [mixInspection, setMixInspection] = useState<MixInspection | null>(null);
   const [clippingDialog, setClippingDialog] = useState<{ description: string; resolve: (choice: ClippingChoice) => void } | null>(null);
+  const [comparisonOpen, setComparisonOpen] = useState(false);
+  const [comparisonVariant, setComparisonVariant] = useState<ComparisonVariant | null>(null);
+  const comparisonRun = useRef<ComparisonRun | null>(null);
   const [midiSelection, setMidiSelection] = useState<Selection | null>(null);
   const protectMidiTake = useRef(false);
   const [waveManifest, setWaveManifest] = useState<string | null>(null);
@@ -253,6 +265,7 @@ export default function App() {
   const recordingPending = useRef(false);
   const projectInput = useRef<HTMLInputElement>(null);
   const materialInput = useRef<HTMLInputElement>(null);
+  const scoreScroll = useRef<HTMLDivElement>(null);
   const project = useMemo<Project>(() => ({ version: 1, score, materials, conversation, codexSession, sourceReferences }),
     [score, materials, conversation, codexSession, sourceReferences]);
   const track = getTrack(score, selection.trackId);
@@ -306,9 +319,33 @@ export default function App() {
   const [auditionedProposal, setAuditionedProposal] = useState<ProposalAudition | null>(null);
   const activeAudition = proposalPlayback.playing || proposalPlayback.loading ? auditionedProposal : null;
   const mixerPlayback = proposalPlayback.playing ? proposalPlayback : playback;
-  const transportWindow = playbackWindow(score, range ?? undefined);
+  const comparisonSpan = useMemo(() => ({ startBar: range?.startBar ?? current.bar, endBar: range?.endBar ?? current.bar }),
+    [range?.startBar, range?.endBar, current.bar]);
+  const comparisonProposal = useMemo(() => {
+    if (!comparisonOpen || !conversation.some(turn => turn.proposal && !turn.status)) return;
+    for (const turn of [...conversation].reverse()) {
+      if (!turn.proposal || turn.status) continue;
+      try {
+        const version = comparisonProposalScore(score, turn, comparisonSpan);
+        if (version) return { id: turn.id, version };
+      } catch { /* Skip conflicting drafts when choosing a proposal for comparison. */ }
+    }
+  }, [comparisonOpen, comparisonSpan, conversation, score]);
+  const transportWindow = playbackWindow(score, comparisonOpen ? comparisonSpan : range ?? undefined);
   const materialPlayback = useMaterialPlayback(setError);
-  const { playing: materialPlaying, stop: stopMaterial } = materialPlayback;
+  const { playing: materialPlaying } = materialPlayback;
+  const comparisonPlaying = comparisonVariant === 'source' ? !!materialPlaying
+    : comparisonVariant === 'proposal' ? proposalPlayback.playing : !!comparisonVariant && playback.playing;
+  const transportLoading = playback.loading || (comparisonVariant === 'proposal' && proposalPlayback.loading);
+  const clearComparison = useCallback(() => {
+    comparisonRun.current?.unsubscribe?.();
+    comparisonRun.current = null;
+    setComparisonVariant(null);
+  }, []);
+  useEffect(() => {
+    if (comparisonVariant && !comparisonPlaying && !transportLoading) clearComparison();
+  }, [comparisonVariant, comparisonPlaying, transportLoading, clearComparison]);
+  useEffect(() => () => comparisonRun.current?.unsubscribe?.(), []);
   const currentPlaybackBar = useSyncExternalStore(scoreClock.subscribe,
     () => Math.min(barCount(score) - 1, Math.floor(scoreClock.position() / capacity)));
 
@@ -379,6 +416,7 @@ export default function App() {
     try {
       candidate = validateScore(candidate);
       mixGesture.current = null;
+      stopComparison();
       playback.stop();
       stopProposal();
       setMovingSection(false);
@@ -408,6 +446,7 @@ export default function App() {
   }
   function undo() {
     mixGesture.current = null;
+    stopComparison();
     playback.stop();
     stopProposal();
     setMovingSection(false);
@@ -416,14 +455,16 @@ export default function App() {
       if (!target) return previous;
       return {
         past: previous.past.slice(0, -1), score: target.score,
-        future: [{ score: previous.score, references: target.references ? previous.references : undefined }, ...previous.future],
-        references: target.references?.filter(reference => materials.some(material => material.id === reference.materialId)) ?? previous.references,
+        future: [{ score: previous.score, references: target.references ? previous.references : undefined,
+          alignments: target.alignments ? previous.references.filter(reference => reference.manual) : undefined }, ...previous.future],
+        references: restoreReferences(previous.references, target),
         structureRevision: previous.structureRevision + (target.references ? 1 : 0),
       };
     });
   }
   function redo() {
     mixGesture.current = null;
+    stopComparison();
     playback.stop();
     stopProposal();
     setMovingSection(false);
@@ -431,17 +472,24 @@ export default function App() {
       const target = previous.future[0];
       if (!target) return previous;
       return {
-        past: [...previous.past, { score: previous.score, references: target.references ? previous.references : undefined }],
+        past: [...previous.past, { score: previous.score, references: target.references ? previous.references : undefined,
+          alignments: target.alignments ? previous.references.filter(reference => reference.manual) : undefined }],
         score: target.score, future: previous.future.slice(1),
-        references: target.references?.filter(reference => materials.some(material => material.id === reference.materialId)) ?? previous.references,
+        references: restoreReferences(previous.references, target),
         structureRevision: previous.structureRevision + (target.references ? 1 : 0),
       };
     });
+  }
+  function restoreReferences(previous: SourceReference[], entry: HistoryEntry) {
+    const exists = (reference: SourceReference) => materials.some(material => material.id === reference.materialId);
+    if (entry.alignments) return mergeSourceReferences(previous.filter(reference => !reference.manual), entry.alignments.filter(exists));
+    return entry.references?.filter(exists) ?? previous;
   }
   function selectRange(anchor: Selection, end: Selection, trackIds?: string[]) {
     rangeAnchor.current = anchor;
     const next = measureRange(score, anchor, end);
     if (trackIds) next.trackIds = trackIds;
+    stopComparison();
     playback.stop();
     playback.seek(next.startBar * capacity);
     setSelectionRange(next);
@@ -450,6 +498,10 @@ export default function App() {
     setNoteEntry(false);
   }
   function focusSelection(next: Selection) {
+    if (comparisonOpen) {
+      stopComparison();
+      playback.jump(next.bar * capacity + next.start);
+    }
     if (range) playback.stop();
     rangeAnchor.current = next;
     setSelectionRange(null);
@@ -466,6 +518,17 @@ export default function App() {
     const next = Math.max(0, Math.min(barCount(score) - 1, bar));
     select({ ...current, bar: next, start: 0 }, extend);
     if (!extend && (!playback.playing || range)) playback.seek(next * capacity);
+  }
+  function openScoreLocation(location: Selection) {
+    const position = location.bar * capacity + location.start;
+    stopProposal();
+    stopMaterial();
+    playback.stop();
+    select(location);
+    playback.seek(position);
+    if (position === 0) scoreScroll.current?.scrollTo({ top: 0, left: 0 });
+    setNoteEntry(false);
+    switchMode('edit');
   }
   function sound(pitches: number[], item = track, velocities?: number[]) {
     if (audibleTracks.has(item.id) && !playback.playing && !playback.loading && !activeAudition) {
@@ -560,6 +623,7 @@ export default function App() {
   function selectPassage(next: MeasureRange) {
     const trackId = next.trackIds.includes(track.id) ? track.id : next.trackIds[0];
     const location = { trackId, bar: next.startBar, start: 0 };
+    stopComparison();
     setNoteEntry(false);
     setSelection(location);
     if (trackId !== track.id) setInsertPitch(defaultPitch(getTrack(score, trackId)));
@@ -687,17 +751,24 @@ export default function App() {
     updateMixer('room', current => roomLevel(current) === value ? current : { ...current, room: value });
   }, [updateMixer]);
   function playScore() {
+    if (comparisonRun.current) { stopComparison(); return; }
     if (playback.playing || playback.loading) { playback.stop(); return; }
     stopProposal();
     stopMaterial();
     setError('');
-    void playback.play(score, { loop, metronome, span: range ?? undefined });
+    void playback.play(score, { loop, metronome, span: comparisonOpen ? comparisonSpan : range ?? undefined });
+  }
+  function stopMaterial() {
+    if (comparisonRun.current?.variant === 'source') clearComparison();
+    materialPlayback.stop();
   }
   function stopProposal() {
+    if (comparisonRun.current?.variant === 'proposal') clearComparison();
     proposalPlayback.stop(true);
     setAuditionedProposal(null);
   }
   function playProposal(audition: ProposalAudition, version: Score, span?: BarSpan) {
+    stopComparison();
     playback.stop();
     stopMaterial();
     proposalPlayback.stop();
@@ -707,22 +778,102 @@ export default function App() {
     void proposalPlayback.play(version, { span });
   }
   function resetTransport() {
+    stopComparison();
     playback.stop();
     stopProposal();
+    if (comparisonOpen) stopMaterial();
     playback.seek(transportWindow.start);
   }
   function playMaterial(material: Material) {
+    stopComparison();
     playback.stop();
     stopProposal();
     materialPlayback.play(material);
   }
+  function stopComparison() {
+    const variant = comparisonRun.current?.variant;
+    if (!variant) return;
+    clearComparison();
+    if (variant === 'source') stopMaterial();
+    else if (variant === 'proposal') stopProposal();
+    else playback.stop();
+  }
+  function toggleComparison() {
+    if (comparisonOpen) stopComparison();
+    else {
+      playback.stop();
+      stopProposal();
+      stopMaterial();
+      playback.seek(range ? range.startBar * capacity : current.bar * capacity + current.start);
+    }
+    setComparisonOpen(!comparisonOpen);
+  }
+  function seekComparison(tick: number) {
+    const run = comparisonRun.current;
+    if (run?.variant === 'source') {
+      materialPlayback.seekClip(run.alignment.secondsAt(tick));
+      playback.seek(tick);
+    } else if (run?.variant === 'proposal') {
+      proposalPlayback.jump(tick * run.proposalScale);
+      playback.seek(tick);
+    } else {
+      stopProposal();
+      stopMaterial();
+      playback.jump(tick);
+    }
+  }
+  function playComparison(variant: ComparisonVariant, target: ComparisonTarget) {
+    if (comparisonRun.current?.variant === variant) { stopComparison(); return; }
+    try {
+      const proposal = variant === 'proposal' && comparisonProposal;
+      if (variant === 'proposal' && !proposal) return;
+      const version = proposal ? proposal.version : score;
+      const alignment = sourceAlignment(score, target.reference);
+      const bounds = playbackWindow(score, target.span);
+      const tick = playback.position();
+      const from = tick >= bounds.start && tick < bounds.end ? tick : bounds.start;
+      stopComparison();
+      playback.stop();
+      stopProposal();
+      stopMaterial();
+      playback.seek(from);
+      setError('');
+
+      const run: ComparisonRun = { variant, alignment, proposalScale: barTicks(version.meter) / capacity };
+      comparisonRun.current = run;
+      setComparisonVariant(variant);
+      if (variant === 'source') {
+        materialPlayback.playClip(target.material, {
+          start: alignment.secondsAt(bounds.start), end: alignment.secondsAt(bounds.end), from: alignment.secondsAt(from), loop,
+          onPosition: seconds => { if (comparisonRun.current === run) playback.seek(alignment.tickAt(seconds)); },
+        });
+      } else if (proposal) {
+        run.unsubscribe = proposalPlayback.subscribe(() => playback.seek(proposalPlayback.position() / run.proposalScale));
+        proposalPlayback.seek(from * run.proposalScale);
+        setAuditionedProposal({ id: proposal.id, variant: 'after' });
+        void proposalPlayback.play(version, { span: target.span, loop });
+      } else {
+        void playback.play(score, { span: target.span, loop, metronome });
+      }
+    } catch (failure) { setError(message(failure)); }
+  }
+  function saveAlignment(reference: SourceReference) {
+    stopComparison();
+    setHistory(previous => ({
+      ...previous, future: [],
+      past: [...previous.past.slice(-39), { score: previous.score, alignments: previous.references.filter(item => item.manual) }],
+      references: mergeSourceReferences(previous.references, [reference]),
+    }));
+  }
   async function playWaveReference() {
     if (materialPlaying === wavePreviewId) { stopMaterial(); return; }
     if (wavePreviewPending.current) return;
+    stopComparison();
     wavePreviewPending.current = true;
     setWavePreviewLoading(true);
     try {
       wavePreviewUrl.current ??= await loadWaveReference();
+      if (comparisonRun.current) return;
       playback.stop();
       stopProposal();
       materialPlayback.play({ id: wavePreviewId, dataUrl: wavePreviewUrl.current });
@@ -785,7 +936,7 @@ export default function App() {
   function loadWorkspace(workspace: ProjectWorkspace, starting = false) {
     const { project } = workspace;
     persistence.reset(waveLaunch.kind !== 'standalone' && workspace.file ? { ...workspace, file: null, dirty: true } : workspace);
-    if (!starting) { playback.stop(true); stopProposal(); stopMaterial(); }
+    if (!starting) { stopComparison(); playback.stop(true); stopProposal(); stopMaterial(); }
     setHistory(previous => ({
       past: [], score: project.score, future: [], references: project.sourceReferences ?? [],
       structureRevision: previous.structureRevision + 1,
@@ -806,6 +957,7 @@ export default function App() {
     setNoteEntry(false);
     setMode('edit');
     setMovingSection(false);
+    setComparisonOpen(false);
     setEditorOpen(true);
     if (!starting) setProjectEpoch(previous => previous + 1);
     setError(workspace.notice ?? '');
@@ -938,7 +1090,7 @@ export default function App() {
     setCheckingMix(true);
     setError('');
     try {
-      const { levels } = await prepareWavMix(score);
+      const levels = await inspectWavMix(score);
       const inspection = { score, levels };
       setMixInspection(inspection);
       complete?.(inspection);
@@ -975,23 +1127,21 @@ export default function App() {
   function exportMix() {
     setMenu(null);
     return transitionProject(async () => {
-      setMixExporting(true);
+      setMixExportProgress(0);
       setError('');
       try {
-        const mix = await prepareWavMix(score);
-        const { levels } = mix;
-        setMixInspection({ score, levels });
-        if (levels.clippedSamples) {
+        await exportWavMix(score, async levels => {
+          setMixInspection({ score, levels });
+          if (!levels.clippedSamples) return true;
           const choice = await chooseClippingAction(t('WAV 峰值 {peak} dBFS，{count} 个采样会削波。', {
             peak: formatPeak(levels.peak), count: levels.clippedSamples.toLocaleString(language),
           }));
           if (choice === 'lower') applySafeMaster({ score, levels });
-          if (choice !== 'export') return;
-        }
-        await exportWavMix(score.title, mix);
+          return choice === 'export';
+        }, setMixExportProgress);
       }
       catch (failure) { setError('导出失败：' + message(failure)); }
-      finally { setMixExporting(false); }
+      finally { setMixExportProgress(null); }
     });
   }
   function sendToWave() {
@@ -1007,7 +1157,7 @@ export default function App() {
               peak: formatPeak(peak), tracks,
             }));
             if (choice === 'lower') {
-              const { levels } = await prepareWavMix(score);
+              const levels = await inspectWavMix(score);
               applySafeMaster({ score, levels }, Math.max(levels.peak, peak));
             }
             return choice === 'export';
@@ -1037,6 +1187,7 @@ export default function App() {
     if (menu === 'track' && event.target instanceof Node && trackPicker.current?.contains(event.target)) return;
     if (event.key === 'Escape' && movingSection) { event.preventDefault(); setMovingSection(false); return; }
     if (event.key === 'Escape' && noteEntry) { event.preventDefault(); setNoteEntry(false); return; }
+    if (event.key === 'Escape' && comparisonRun.current) { event.preventDefault(); stopComparison(); return; }
     if (event.key === 'Escape' && activeAudition) { event.preventDefault(); stopProposal(); return; }
     if (event.key === 'Escape' && range) { event.preventDefault(); focusSelection(current); return; }
     if (editing) return;
@@ -1314,7 +1465,7 @@ export default function App() {
               <div className="section-actions"><IconButton label={t('添加小节')} onClick={() => changeBar(true)}><Plus size={16}/></IconButton>
               <IconButton label={t('删除小节')} disabled={barCount(score) <= 1} onClick={() => changeBar(false)}><Minus size={16}/></IconButton></div></div>
             <div className="bar-grid">{track.measures.map((events, bar) => <button key={bar} aria-label={t('第 {n} 小节', { n: bar + 1 })}
-              className={(current.bar === bar || (range && inMeasureRange(range, track.id, bar)) ? 'selected ' : '') + (playback.playing && currentPlaybackBar === bar ? 'playing' : '')}
+              className={(current.bar === bar || (range && inMeasureRange(range, track.id, bar)) ? 'selected ' : '') + ((playback.playing || comparisonPlaying) && currentPlaybackBar === bar ? 'playing' : '')}
               onClick={event => selectBar(bar, event.shiftKey)}><span>{bar + 1}</span><div className="mini-staff">
                 {events.slice(0, 6).map((event, index) => <i key={index} style={{ left: (event.start / capacity * 84 + 5) + '%', top: (track.instrument === 'drums' ? 48 : Math.max(15, Math.min(78, 70 - (event.pitches[0] - 60) * 3))) + '%' }}/>)}
               </div></button>)}</div>
@@ -1333,16 +1484,25 @@ export default function App() {
       <main className="main-editor">
         <div className="transport-toolbar">
           <div className="transport-controls">
-            <IconButton label={t(range ? '返回选区开头' : '返回开头')} onClick={() => { resetTransport(); if (!range) selectBar(0); }}><SkipBack size={17}/></IconButton>
-            <button className="play-button" aria-label={playback.loading ? t('取消加载') : playback.playing ? t('暂停乐谱') : t('播放乐谱')} onClick={playScore}>
-              {playback.loading ? <Loader2 size={17} className="spin"/> : playback.playing ? <Pause size={17} fill="currentColor"/> : <Play size={17} fill="currentColor"/>}
+            <IconButton label={t(range || comparisonOpen ? '返回选区开头' : '返回开头')}
+              onClick={() => { resetTransport(); if (!range && !comparisonOpen) selectBar(0); }}><SkipBack size={17}/></IconButton>
+            <button className="play-button" aria-label={transportLoading ? t('取消加载') : comparisonPlaying ? t('暂停对照试听') : playback.playing ? t('暂停乐谱') : t('播放乐谱')} onClick={playScore}>
+              {transportLoading ? <Loader2 size={17} className="spin"/> : playback.playing || comparisonPlaying ? <Pause size={17} fill="currentColor"/> : <Play size={17} fill="currentColor"/>}
             </button>
             <IconButton label={t('停止播放')} onClick={resetTransport}><Square size={15}/></IconButton>
-            <IconButton label={t(range ? '循环选区' : '循环播放')} active={loop} pressed={loop}
-              onClick={() => { setLoop(!loop); playback.setLoop(!loop); }}><Repeat2 size={19}/></IconButton>
+            <IconButton label={t(comparisonOpen ? '循环对照段' : range ? '循环选区' : '循环播放')} active={loop} pressed={loop}
+              onClick={() => {
+                setLoop(!loop);
+                playback.setLoop(!loop);
+                if (comparisonRun.current?.variant === 'proposal') proposalPlayback.setLoop(!loop);
+                materialPlayback.setClipLoop(!loop);
+              }}><Repeat2 size={19}/></IconButton>
             <IconButton label={t('节拍器')} active={metronome} pressed={metronome}
               onClick={() => { setMetronome(!metronome); playback.setMetronome(!metronome); }}><Metronome size={18}/></IconButton>
+            <IconButton label={t('同步校谱')} active={comparisonOpen} pressed={comparisonOpen}
+              onClick={toggleComparison}><AudioWaveform size={18}/></IconButton>
             {desktop && <IconButton label={t('MIDI 键盘')} disabled={changingProject || recording} onClick={() => {
+              stopComparison();
               playback.stop();
               stopProposal();
               stopMaterial();
@@ -1354,12 +1514,12 @@ export default function App() {
             onBlur={event => setInitialTempo(event.currentTarget)} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}/><span>BPM</span></label>
           {range && <span className="transport-range" title={t('播放所选小节')}>{range.startBar === range.endBar
             ? t('第 {n} 小节', { n: range.startBar + 1 }) : t('第 {start}–{end} 小节', { start: range.startBar + 1, end: range.endBar + 1 })}</span>}
-          <TransportPosition clock={scoreClock} bounds={transportWindow} end={totalTicks} timeline={timeline} onSeek={tick => {
-            stopProposal();
-            stopMaterial();
-            playback.jump(tick);
-          }} t={t}/>
+          <TransportPosition clock={scoreClock} bounds={transportWindow} end={totalTicks} timeline={timeline} onSeek={seekComparison} t={t}/>
         </div>
+        {comparisonOpen && <SourceComparison key={projectEpoch} score={score} span={comparisonSpan} selectedBar={current.bar}
+          materials={materials} references={sourceReferences} clock={scoreClock} active={comparisonVariant}
+          proposalAvailable={!!comparisonProposal} t={t} onPlay={playComparison} onSeek={seekComparison} onStop={stopComparison}
+          onAlign={saveAlignment} onClose={toggleComparison} onImport={() => materialInput.current?.click()}/>}
         {mode === 'edit' ? <div className="notation-toolbar" aria-label={t('乐谱编辑工具')}>
           <button type="button" className={'icon-button' + (!noteEntry ? ' active' : '')} aria-label={t('鼠标选择')} aria-pressed={!noteEntry}
             title={t('鼠标选择 (V / Esc)')} onClick={() => { setNoteEntry(false); setDraggedDuration(null); }}><MousePointer2 size={17}/></button>
@@ -1410,7 +1570,7 @@ export default function App() {
         <button className="pane-toggle left" onClick={() => setLeftOpen(value => !value)} title={leftOpen ? t('收起音轨栏') : t('展开音轨栏')} aria-label={leftOpen ? t('收起音轨栏') : t('展开音轨栏')}>{leftOpen ? <ChevronLeft size={16}/> : <ChevronRight size={16}/>}</button>
         <button className="pane-toggle right" onClick={() => setRightOpen(value => !value)} title={rightOpen ? t('收起会话栏') : t('展开会话栏')} aria-label={rightOpen ? t('收起会话栏') : t('展开会话栏')}>{rightOpen ? <ChevronRight size={16}/> : <ChevronLeft size={16}/>}</button>
         {mode === 'arrange' ? <ArrangementView score={score} selection={current} range={range}
-          playingBar={playback.playing ? currentPlaybackBar : null} t={t} hasClipboard={!!measureClipboard}
+          playingBar={playback.playing || comparisonPlaying ? currentPlaybackBar : null} t={t} hasClipboard={!!measureClipboard}
           canMove={!!range && (range.trackIds.length === score.tracks.length || !!rangeHasNotes)}
           moving={movingSection} onCopy={copyPassage} onPaste={pastePassage} onRepeat={repeatPassage}
           onToggleMove={() => setMovingSection(value => !value)} onMoveToEnd={() => movePassage(barCount(score))}
@@ -1418,7 +1578,7 @@ export default function App() {
             select({ trackId: score.tracks[row].id, bar, start: 0 });
             playback.seek(bar * capacity);
             switchMode('edit');
-          }}/> : <div className="score-scroll">
+          }}/> : <div className="score-scroll" ref={scoreScroll}>
           <div className="paper-wrap" style={{ width: zoom + '%' }}>
             <section className="score-paper" aria-label={t('五线谱')}>
               <div className="score-title-area">
@@ -1432,7 +1592,8 @@ export default function App() {
               </div>
               <Suspense fallback={<div className="staff-loading" role="status"><Loader2 size={16} className="spin"/> {t('正在排版乐谱…')}</div>}>
                 <Staff score={score} tracks={visibleTracks} selection={current} range={range} clock={scoreClock}
-                  playing={playback.playing} showPlayhead={materialPlaying === null} loading={playback.loading} zoom={zoom}
+                  playing={playback.playing || comparisonPlaying} showPlayhead={materialPlaying === null || comparisonVariant === 'source'}
+                  loading={transportLoading} zoom={zoom}
                   editable={mode === 'edit'} entryDuration={mode === 'edit' && noteEntry ? insertDuration : null}
                   draggedDuration={draggedDuration} onSelect={select} onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
                   barsPerSystem={barsPerSystem}/>
@@ -1452,7 +1613,7 @@ export default function App() {
       <CodexDock key={projectEpoch} score={score} selection={current} range={range} materials={materials} attached={attached} turns={conversation} setTurns={setConversation}
         session={codexSession} setSession={setCodexSession} sourceReferences={sourceReferences} setSourceReferences={setSourceReferences}
         onAttach={() => materialInput.current?.click()} onToggleAttachment={toggleAttachment} onRecord={() => void toggleRecord()} recording={recording}
-        onApply={commit} onAudition={playProposal} activeAudition={activeAudition} onStopAudition={stopProposal}
+        onApply={commit} onLocate={openScoreLocation} onAudition={playProposal} activeAudition={activeAudition} onStopAudition={stopProposal}
         selectionPanel={selectionPanel} scorePanel={scorePanel} materialsPanel={materialPanel}/>
     </div>
     {error && <div className="toast" role="alert" onClick={() => setError('')}>{t(error)}<button onClick={() => setError('')} aria-label={t('关闭提示')}>×</button></div>}
@@ -1472,7 +1633,10 @@ export default function App() {
         aria-label={t('缩放比例')} onChange={event => setZoom(Number(event.target.value))}/><Plus size={13}/></span><span>{zoom}%</span>
       <button onClick={() => setZoom(100)}>{t('适应')}</button><span className="footer-spacer"/>
       {waveLaunch.kind === 'standalone' && (waveExporting || waveManifest) && <span className="wave-export-status" role="status" title={waveManifest ?? undefined}>{t(waveExporting ? '正在导出分轨…' : 'Wave 分轨包已导出')}</span>}
-      {mixExporting && <span role="status">{t('正在导出 WAV…')}</span>}
+      {mixExportProgress !== null && <span role="progressbar" aria-label={t('正在导出 WAV…')}
+        aria-valuenow={Math.floor(mixExportProgress * 100)}>
+        {t('正在导出 WAV…')} {mixExportProgress.toLocaleString(language, { style: 'percent', maximumFractionDigits: 0 })}
+      </span>}
       <span className="save-status" role="status" title={saveStatus.detail ? t(saveStatus.detail) : saveStatus.file?.path}><span className={'saved-dot ' + saveStatus.phase}/>{t(saveLabel)}</span><strong>RHYTHM v0.1.0</strong></footer>
   </div>;
 }

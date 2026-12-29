@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
-import { renderScoreAudio, WAVE_SAMPLE_RATE } from '../music/playback';
-import { audibleTrackIds, barCount, barTicks, masterVolume, roomLevel, type MeasureRange, type Score } from '../music/score';
+import { renderScoreAudioBlocks, WAVE_SAMPLE_RATE } from '../music/playback';
+import { audibleTrackIds, barCount, barTicks, masterVolume, type MeasureRange, type Score } from '../music/score';
 import { tempoTimeline } from '../music/tempo';
 import { inspectPcm, type PcmLevels } from '../music/levels';
 import { chooseExportPath, downloadFile } from './storage';
@@ -37,6 +37,7 @@ export function waveBarRange(score: Score, range: MeasureRange | null) {
 }
 
 const frameBytes = 4;
+const chunkFrames = 256 * 1024;
 
 function wavHeader(frames: number) {
   const header = new Uint8Array(44);
@@ -58,17 +59,15 @@ function wavHeader(frames: number) {
   return header;
 }
 
-// Stream interleaved PCM, including cue padding when the score is shorter.
-function* pcmChunks(audio: AudioBuffer, frames: number, gain = 1) {
+function* pcmChunks(audio: AudioBuffer, firstFrame: number, gain: number) {
   const left = audio.getChannelData(0);
   const right = audio.getChannelData(1);
-  const chunkFrames = 256 * 1024;
   const sample = (value: number) => Math.round(Math.max(-1, Math.min(1, value * gain)) * 32767);
-  for (let start = 0; start < frames; start += chunkFrames) {
-    const end = Math.min(start + chunkFrames, frames);
+  for (let start = firstFrame; start < audio.length; start += chunkFrames) {
+    const end = Math.min(start + chunkFrames, audio.length);
     const bytes = new Uint8Array((end - start) * frameBytes);
     const pcm = new DataView(bytes.buffer);
-    for (let index = start; index < Math.min(end, audio.length); index++) {
+    for (let index = start; index < end; index++) {
       const offset = (index - start) * frameBytes;
       pcm.setInt16(offset, sample(left[index]), true);
       pcm.setInt16(offset + 2, sample(right[index]), true);
@@ -77,53 +76,58 @@ function* pcmChunks(audio: AudioBuffer, frames: number, gain = 1) {
   }
 }
 
-function* wavChunks(audio: AudioBuffer, frames: number, gain = 1) {
-  yield wavHeader(frames);
-  yield* pcmChunks(audio, frames, gain);
+interface RenderPcmOptions {
+  startTick?: number;
+  stemId?: string;
+  write?: (bytes: Uint8Array<ArrayBuffer>) => void | Promise<void>;
+  onProgress?: (fraction: number) => void;
 }
 
-interface WavMix { audio: AudioBuffer; gain: number; levels: PcmLevels }
-let recentMix: { score: Score; audio: AudioBuffer } | undefined;
-let releaseMix: ReturnType<typeof setTimeout> | undefined;
-
-export async function prepareWavMix(score: Score) {
-  const previous = recentMix?.score;
-  let audio = previous?.tracks === score.tracks && previous.bpm === score.bpm && previous.meter === score.meter
-    && previous.tempoChanges === score.tempoChanges && roomLevel(previous) === roomLevel(score) ? recentMix?.audio : undefined;
-  clearTimeout(releaseMix);
-  recentMix = undefined;
-  const gain = masterVolume(score) / 100;
-  const { frames } = waveBarRange(score, null);
-  // Master gain is linear and follows the effects. Reuse the checked mix for
-  // export and master changes without keeping multiple full-length buffers.
-  audio ??= await renderScoreAudio(gain === 0 ? score : { ...score, masterVolume: 100 }, frames);
-  if (gain > 0 && audio.length * audio.numberOfChannels * Float32Array.BYTES_PER_ELEMENT <= 96 * 1024 * 1024) {
-    recentMix = { score, audio };
-    releaseMix = setTimeout(() => { recentMix = undefined; }, 30_000);
+async function renderPcm(score: Score, frames: number, { startTick = 0, stemId, write, onProgress }: RenderPcmOptions = {}): Promise<PcmLevels> {
+  // Mix gain follows the master effects. Inspect and quantize the same scaled samples.
+  const gain = stemId === undefined ? masterVolume(score) / 100 : 1;
+  const source = gain === 0 || gain === 1 ? score : { ...score, masterVolume: 100 };
+  const levels = { peak: 0, clippedSamples: 0 };
+  let completed = 0;
+  for await (const { audio, offset } of renderScoreAudioBlocks(source, frames, startTick, stemId)) {
+    const block = inspectPcm(audio, gain, offset);
+    levels.peak = Math.max(levels.peak, block.peak);
+    levels.clippedSamples += block.clippedSamples;
+    if (write) for (const bytes of pcmChunks(audio, offset, gain)) await write(bytes);
+    completed += audio.length - offset;
+    onProgress?.(completed / frames);
   }
-  return { audio, gain, levels: inspectPcm(audio, gain) };
+  return levels;
 }
 
-export async function exportWavMix(title: string, { audio, gain }: WavMix) {
+export function inspectWavMix(score: Score) {
+  return renderPcm(score, waveBarRange(score, null).frames);
+}
+
+export async function exportWavMix(score: Score, confirm: (levels: PcmLevels) => Promise<boolean>, onProgress: (fraction: number) => void) {
   const desktop = isTauri();
-  const path = desktop ? await chooseExportPath(title, 'wav') : null;
+  const path = desktop ? await chooseExportPath(score.title, 'wav') : null;
   if (desktop && !path) return false;
-  const frames = audio.length;
+  const { frames } = waveBarRange(score, null);
   if (!path) {
-    downloadFile(title, 'wav', new Blob([...wavChunks(audio, frames, gain)], { type: 'audio/wav' }));
+    const chunks: BlobPart[] = [wavHeader(frames)];
+    const levels = await renderPcm(score, frames, { onProgress, write(bytes) { chunks.push(new Blob([bytes])); } });
+    if (!await confirm(levels)) return false;
+    downloadFile(score.title, 'wav', new Blob(chunks, { type: 'audio/wav' }));
     return true;
   }
   const id = await invoke<string>('begin_mix_export', { path, frames });
   try {
     let offset = 0;
-    for (const bytes of pcmChunks(audio, frames, gain)) {
+    const levels = await renderPcm(score, frames, { onProgress, async write(bytes) {
       await invoke('write_mix_chunk', bytes, { headers: {
         'x-rhythm-wave-id': id, 'x-rhythm-wave-offset': String(offset),
       } });
       offset += bytes.length;
-    }
-    await invoke('finish_mix_export', { id, publish: true });
-    return true;
+    } });
+    const publish = await confirm(levels);
+    await invoke('finish_mix_export', { id, publish });
+    return publish;
   } catch (error) {
     await invoke('finish_mix_export', { id, publish: false }).catch(() => {});
     throw error;
@@ -143,21 +147,23 @@ export async function exportWaveAudio(score: Score, range: MeasureRange | null, 
   try {
     const clipping = { peak: 0, clippedSamples: 0, tracks: 0 };
     for (const [index, track] of tracks.entries()) {
-      const audio = await renderScoreAudio(score, Math.min(scoreFrames, frames), firstBar * barTicks(score.meter), track.id);
-      if (confirmClipping) {
-        const levels = inspectPcm(audio);
-        if (levels.clippedSamples) {
-          clipping.peak = Math.max(clipping.peak, levels.peak);
-          clipping.clippedSamples += levels.clippedSamples;
-          clipping.tracks++;
-        }
-      }
       let offset = 0;
-      for (const bytes of wavChunks(audio, frames)) {
+      async function write(bytes: Uint8Array<ArrayBuffer>) {
         await invoke('write_wave_chunk', bytes, { headers: {
           'x-rhythm-wave-id': id, 'x-rhythm-wave-track': String(index), 'x-rhythm-wave-offset': String(offset),
         } });
         offset += bytes.length;
+      }
+      await write(wavHeader(frames));
+      const playedFrames = Math.min(scoreFrames, frames);
+      const levels = await renderPcm(score, playedFrames, { startTick: firstBar * barTicks(score.meter), stemId: track.id, write });
+      for (let frame = playedFrames; frame < frames; frame += chunkFrames) {
+        await write(new Uint8Array(Math.min(chunkFrames, frames - frame) * frameBytes));
+      }
+      if (levels.clippedSamples) {
+        clipping.peak = Math.max(clipping.peak, levels.peak);
+        clipping.clippedSamples += levels.clippedSamples;
+        clipping.tracks++;
       }
     }
     if (clipping.tracks && confirmClipping && !await confirmClipping(clipping)) {

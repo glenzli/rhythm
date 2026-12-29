@@ -17,11 +17,14 @@ Rhythm is a local-first sheet music editor. Start with your own recording, a dem
 1. Create a score or open a `.rhythm`, MusicXML, or MIDI file.
 2. Import or record audio in the left panel. Imported files are attached to the conversation.
 3. Tell Codex what to transcribe. For example, ask it to transcribe the first four measures, separate the right-hand melody and left-hand bass, and compare the draft with the recording before proposing edits.
-4. Audition the original and the proposal from the proposal card. Apply the edits when they sound right, then adjust pitches, timing, and rests on the staff.
+4. Open **Review by measure** to see pitch, rhythm, voice, velocity, and tie changes for each affected staff. Audition an individual measure before and after the proposal or use **Show in score** to jump to that staff. Select the measures to apply. Use **Apply full proposal** for score-wide settings and new measures.
+5. After a partial acceptance, choose **Revise remaining measures** and tell Codex what to change. The composer shows the revision scope, and the editing tool accepts only pending staff and measure pairs. Accepted changes and independent manual edits stay in the current score.
 
-Codex connects through a locally authenticated App Server. Rhythm gives it access to audio segments, tempo, onsets, and pitch candidates. It can compare a private draft with the recording and refine it before submitting a proposal. Later turns work from the current score and can reuse analysis of previously inspected sections.
+Codex connects through a locally authenticated App Server. Rhythm gives it access to audio segments, tempo, onsets, and pitch candidates. It can compare a private draft with the recording and refine it before submitting a proposal. Later turns work from the current score and can reuse analysis of previously inspected sections. For long scores, Codex receives the whole-score settings and an excerpt near the target. It can read other measures from the complete draft on demand.
 
 Manual editing and playback work without a Codex connection. Projects and acoustic caches are stored locally. An AI conversation sends relevant score context, messages, and on-demand audio segments and analysis to the selected model service.
+
+Open **Recording alignment** in the transport, then choose a recording and a measure range. Switch between the original recording, the current score, and an AI proposal at the same score position. Click the waveform to seek, or enable looping to replay those measures. Rhythm can start from an existing acoustic alignment. Drag the start and end markers or add an interior bar marker to correct timing drift. Manual alignment is saved with the project, supports undo, and takes priority in subsequent Codex review.
 
 ## Editing and playback
 
@@ -34,9 +37,9 @@ Manual editing and playback work without a Codex connection. Projects and acoust
 - Edit tempo marks at individual beats in the Score panel. BPM is in quarter notes. Tempo marks follow full measures when you move or repeat a section. Whole-score Codex proposals can also include tempo marks.
 - Playback uses bundled samples and a moving cursor. Drag the transport slider to resume from a different position. You can loop selected measures and toggle the metronome during playback.
 - In Playback, adjust each track's volume and pan while listening. Mute or solo multiple tracks and save the settings in the `.rhythm` project. Muted tracks do not activate solo isolation.
-- The master fader and room reverb apply to playback, WAV, and Wave stems. During playback, track and master meters show sample peaks. **Check clipping** scans the full WAV mixdown, and export flags samples above 0 dBFS before writing the file.
+- The master fader and room reverb apply to playback, WAV, and Wave stems. During playback, track and master meters show sample peaks. **Check clipping** scans the full WAV mixdown. Export flags samples above 0 dBFS before publishing the file.
 - When clipping is detected, **Lower to safe level** adjusts the master fader to bring the sample peak to −1 dBFS or below. You can audition the adjusted mix or undo the change.
-- Choose **Export → WAV mixdown** for the full score in 48 kHz stereo. Wave uses the same volume, pan, and solo settings for its aligned stems and editable score package.
+- Choose **Export → WAV mixdown** for the full score in 48 kHz stereo. Rhythm renders and writes it in blocks, with progress shown during export. Wave uses the same volume, pan, and solo settings for its aligned stems and editable score package.
 - Use **Settings** in the upper-right corner to switch between Simplified Chinese and English or select the system, light, or dark appearance.
 - The red circled × in the title bar closes the project and returns to Recent projects. Named projects autosave, and unsaved work can be recovered from its local draft.
 

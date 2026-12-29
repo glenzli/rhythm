@@ -6,14 +6,14 @@ export interface MixerLevels {
   tracks: ReadonlyMap<string, number>;
 }
 
-export function inspectPcm(audio: Pick<AudioBuffer, 'getChannelData' | 'numberOfChannels'>, gain = 1): PcmLevels {
+export function inspectPcm(audio: Pick<AudioBuffer, 'getChannelData' | 'numberOfChannels'>, gain = 1, offset = 0): PcmLevels {
   if (gain === 0) return { peak: 0, clippedSamples: 0 };
   const limit = 1 / gain;
   let peak = 0;
   let clippedSamples = 0;
   for (let channel = 0; channel < audio.numberOfChannels; channel++) {
     const samples = audio.getChannelData(channel);
-    for (let index = 0; index < samples.length; index++) {
+    for (let index = offset; index < samples.length; index++) {
       const magnitude = Math.abs(samples[index]);
       if (magnitude > peak) peak = magnitude;
       if (magnitude > limit) clippedSamples++;

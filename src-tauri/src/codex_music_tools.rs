@@ -58,6 +58,7 @@ pub fn tool_specs() -> Vec<Value> {
         tool(COMPARE_DRAFT, "Compare the selected bars of the current private draft against the corresponding original recording interval (up to 24 seconds), reusing source evidence where available. Returns onset and pitch diagnostics, active chroma similarity, and (by default) actual source and synthesized draft clips using Rhythm's samples. Absolute sourceStartSeconds is the recording time at the beginning of startBar; consult the project's sourceReferences when aligning. Compare only relevant passages. Mixed-instrument differences are not ground-truth error.",
             json!({"audioIndex":{"type":"integer"},"startBar":{"type":"integer","description":"Zero-based draft bar index"},"barCount":{"type":"integer"},
                 "sourceStartSeconds":{"type":"number","description":"Absolute recording time aligned to the beginning of startBar"},
+                "sourceEndSeconds":{"type":"number","description":"Optional absolute recording time at the end of the chosen bars, using a manual alignment if available. Defaults to the draft's duration after sourceStartSeconds."},
                 "includeAudio":{"type":"boolean","description":"Return original and synthesized clips; default true"}}), &["audioIndex","startBar","barCount","sourceStartSeconds"]),
     ]
 }
@@ -219,14 +220,45 @@ pub struct Workspace {
 }
 
 #[derive(Deserialize)]
+#[serde(
+    tag = "scope",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum MeasureScope {
+    Range {
+        track_ids: Vec<String>,
+        start_bar: usize,
+        end_bar: usize,
+    },
+    Revision {
+        measures: Vec<MeasureAddress>,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MeasureScope {
-    track_ids: Vec<String>,
-    start_bar: usize,
-    end_bar: usize,
+struct MeasureAddress {
+    track_id: String,
+    bar: usize,
 }
 
 impl MeasureScope {
+    fn allows(&self, track_id: &str, bar: usize) -> bool {
+        match self {
+            Self::Range {
+                track_ids,
+                start_bar,
+                end_bar,
+            } => {
+                (*start_bar..=*end_bar).contains(&bar) && track_ids.iter().any(|id| id == track_id)
+            }
+            Self::Revision { measures } => measures
+                .iter()
+                .any(|measure| measure.bar == bar && measure.track_id == track_id),
+        }
+    }
+
     fn validate_proposal(&self, proposal: &Value) -> Result<(), String> {
         let allowed = proposal["appendBars"].as_u64() == Some(0)
             && ["title", "bpm", "tempoChanges", "meter", "key"]
@@ -234,16 +266,20 @@ impl MeasureScope {
                 .all(|field| proposal[*field].is_null())
             && proposal["measures"].as_array().is_some_and(|edits| {
                 edits.iter().all(|edit| {
-                    edit["trackId"]
-                        .as_str()
-                        .is_some_and(|id| self.track_ids.iter().any(|track| track == id))
-                        && edit["bar"].as_u64().is_some_and(|bar| {
-                            (self.start_bar as u64..=self.end_bar as u64).contains(&bar)
-                        })
+                    let track_id = edit["trackId"].as_str();
+                    let bar = edit["bar"]
+                        .as_u64()
+                        .and_then(|bar| usize::try_from(bar).ok());
+                    track_id
+                        .zip(bar)
+                        .is_some_and(|(id, bar)| self.allows(id, bar))
                 })
             });
         if !allowed {
-            return Err("Edit exceeds the selected measure range. Use only the selected track IDs and bars; keep global settings and bar count unchanged.".into());
+            return Err(match self {
+                Self::Range { .. } => "Edit exceeds the selected measure range. Use only the selected track IDs and bars; keep global settings and bar count unchanged.",
+                Self::Revision { .. } => "Edit exceeds the proposal revision scope. Use only the listed track ID and bar pairs and keep global settings and bar count unchanged.",
+            }.into());
         }
         Ok(())
     }
@@ -320,6 +356,7 @@ struct CompareArgs {
     start_bar: usize,
     bar_count: usize,
     source_start_seconds: f64,
+    source_end_seconds: Option<f64>,
     include_audio: Option<bool>,
 }
 
@@ -363,24 +400,34 @@ impl Workspace {
     }
 
     pub fn restrict_to(&mut self, target: &Value) -> Result<(), String> {
-        if target["scope"] != "range" {
+        if !matches!(target["scope"].as_str(), Some("range" | "revision")) {
             return Ok(());
         }
         let scope: MeasureScope = args(target.clone())?;
-        let count = scope
-            .end_bar
-            .checked_sub(scope.start_bar)
-            .and_then(|span| span.checked_add(1))
-            .ok_or("Invalid measure range")?;
-        let selected = self.draft.read(scope.start_bar, count)?;
-        if scope.track_ids.is_empty()
-            || !scope.track_ids.iter().all(|id| {
-                selected["tracks"].as_array().is_some_and(|tracks| {
-                    tracks.iter().any(|track| track["id"].as_str() == Some(id))
-                })
-            })
-        {
-            return Err("Invalid selected tracks".into());
+        match &scope {
+            MeasureScope::Range {
+                track_ids,
+                start_bar,
+                end_bar,
+            } => {
+                if start_bar > end_bar
+                    || track_ids.is_empty()
+                    || !track_ids
+                        .iter()
+                        .all(|id| self.draft.has_measure(id, *end_bar))
+                {
+                    return Err("Invalid selected tracks or measure range".into());
+                }
+            }
+            MeasureScope::Revision { measures } => {
+                if measures.is_empty()
+                    || !measures
+                        .iter()
+                        .all(|measure| self.draft.has_measure(&measure.track_id, measure.bar))
+                {
+                    return Err("Invalid measures for proposal revision".into());
+                }
+            }
         }
         self.edit_scope = Some(scope);
         Ok(())
@@ -507,7 +554,9 @@ impl Workspace {
                 let material = self.material(input.audio_index)?;
                 let range = material.range(
                     input.source_start_seconds,
-                    input.source_start_seconds + duration,
+                    input
+                        .source_end_seconds
+                        .unwrap_or(input.source_start_seconds + duration),
                 )?;
                 let (analysis, cache_status) = material.segment(&range)?;
                 let source_clip = if include_audio {
@@ -545,9 +594,12 @@ impl Workspace {
                 );
                 let mut result = ToolResult::text(value, summary);
                 if let Some(source_clip) = source_clip {
-                    let rendered = self.bank.render(&notes, analysis.end - analysis.start)?;
+                    let render_duration = input
+                        .source_end_seconds
+                        .map_or(analysis.end - analysis.start, |_| duration);
+                    let rendered = self.bank.render(&notes, render_duration)?;
                     result.audio("A: Actual original recording segment.", &source_clip);
-                    result.audio("B: Synthesized current draft for the same time span, using Rhythm's bundled instrument samples.",&rendered);
+                    result.audio("B: Synthesized draft for the corresponding measures, using Rhythm's bundled samples.", &rendered);
                 }
                 // These are observed comparison intervals, not claims that the
                 // corresponding draft or alignment has been accepted by the user.
@@ -710,6 +762,48 @@ mod tests {
     }
 
     #[test]
+    fn proposal_revision_preserves_adopted_measures_and_disallows_crossing_staff_addresses() {
+        let mut base = score();
+        for track in base["tracks"].as_array_mut().unwrap() {
+            track["measures"] = json!([[], [], []]);
+        }
+        base["tracks"][0]["measures"][1] = json!([{"start":0,"duration":480,"pitches":[62]}]);
+        let mut workspace = Workspace::new(Vec::new(), &base, None, None, false, false).unwrap();
+        workspace
+            .restrict_to(&json!({"scope":"revision","measures":[
+                {"trackId":"right","bar":0}, {"trackId":"left","bar":2}
+            ]}))
+            .unwrap();
+        let right = edit(&[60], 0, 0)["proposal"].clone();
+        let mut left = edit(&[48], 2, 0)["proposal"].clone();
+        left["measures"][0]["trackId"] = json!("left");
+        assert!(
+            workspace
+                .execute(EDIT_DRAFT, json!({"proposal":right}))
+                .success
+        );
+        assert!(
+            workspace
+                .execute(EDIT_DRAFT, json!({"proposal":left}))
+                .success
+        );
+        assert!(!workspace.execute(EDIT_DRAFT, edit(&[65], 1, 0)).success);
+        assert!(workspace
+            .direct_proposal(edit(&[65], 2, 0)["proposal"].clone())
+            .is_err());
+        let adopted =
+            text_result(&workspace.execute(READ_DRAFT, json!({"startBar":1,"barCount":1})));
+        assert_eq!(
+            adopted["tracks"][0]["measures"][0][0]["pitches"],
+            json!([62])
+        );
+        let result = workspace.final_proposal();
+        assert_eq!(result["measures"].as_array().unwrap().len(), 2);
+        assert_eq!(result["measures"][0]["trackId"], "right");
+        assert_eq!(result["measures"][1]["trackId"], "left");
+    }
+
+    #[test]
     fn detects_a_repeated_pulse_without_collapsing_half_double_candidates() {
         let samples = tone_sequence(&[60, 64, 62, 67].repeat(8), 112.0);
         let overview = analyze_rhythm(&samples).overview(samples.len() as f64 / SAMPLE_RATE as f64);
@@ -843,6 +937,15 @@ mod tests {
         .unwrap();
         assert!(rendered.samples.iter().any(|sample| sample.abs() > 0.01));
         assert_eq!(rendered.samples.len(), SAMPLE_RATE * 2);
+
+        let aligned = text_result(&workspace.execute(
+            COMPARE_DRAFT,
+            json!({"audioIndex":1,"startBar":0,"barCount":1,"sourceStartSeconds":0.25,
+                "sourceEndSeconds":1.5,"includeAudio":false}),
+        ));
+        assert_eq!(aligned["sourceStartSeconds"], 0.25);
+        assert_eq!(aligned["sourceEndSeconds"], 1.5);
+        assert_eq!(aligned["draftDurationSeconds"], 2.0);
 
         let before = workspace.final_proposal();
         let mut invalid = edit(&pitches, 0, 0);

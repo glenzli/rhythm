@@ -35,14 +35,18 @@ export interface CodexSession {
 
 export interface SourceReference {
   materialId: string;
-  sourceFingerprint: string;
+  sourceFingerprint?: string;
   startBar: number;
   barCount: number;
   sourceStartSeconds: number;
   sourceEndSeconds: number;
   bpm: number;
   meter: Meter;
+  manual?: true;
+  anchors?: SourceAnchor[];
 }
+
+export interface SourceAnchor { barOffset: number; seconds: number }
 
 // Recovery context is portable with the project. The current score and pending
 // proposal are transmitted separately, so old score snapshots would be redundant.
@@ -64,12 +68,16 @@ export function recoveryHistory(turns: ChatTurn[]) {
 export function mergeSourceReferences(previous: SourceReference[], incoming: SourceReference[]) {
   const merged = new Map<string, SourceReference>();
   for (const reference of [...previous, ...incoming]) {
-    const key = JSON.stringify([reference.materialId, reference.sourceFingerprint, reference.startBar,
-      reference.barCount, reference.bpm, reference.meter]);
+    const key = JSON.stringify(reference.manual
+      ? ['manual', reference.materialId, reference.startBar, reference.barCount]
+      : [reference.materialId, reference.sourceFingerprint, reference.startBar, reference.barCount, reference.bpm, reference.meter]);
     merged.delete(key);
     merged.set(key, reference);
   }
-  return [...merged.values()].slice(-256);
+  const all = [...merged.values()];
+  const manual = all.filter(reference => reference.manual).slice(-256);
+  const automatic = all.filter(reference => !reference.manual);
+  return [...automatic.slice(Math.max(0, automatic.length - (256 - manual.length))), ...manual];
 }
 
 export interface CodexModel {

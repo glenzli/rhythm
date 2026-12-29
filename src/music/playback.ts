@@ -118,9 +118,9 @@ function roomResponse(sampleRate: number) {
   return impulse;
 }
 
-function mixBus(ctx: BaseAudioContext, compress: boolean, master: number, room: number, level = scoreGain) {
+function mixBus(ctx: BaseAudioContext, compress: boolean, master: number, room: number) {
   const bus = ctx.createGain();
-  bus.gain.value = level;
+  bus.gain.value = scoreGain;
   const output = ctx.createGain();
   output.gain.value = master / 100;
   const compressor = compress ? ctx.createDynamicsCompressor() : null;
@@ -432,7 +432,7 @@ async function prepareSounds(bank: InstrumentBank, events: SoundEvent[]): Promis
   }));
 }
 
-export async function renderScoreAudio(score: Score, frames: number, startTick = 0, stemId?: string): Promise<AudioBuffer> {
+export async function* renderScoreAudioBlocks(score: Score, frames: number, startTick = 0, stemId?: string) {
   const timeline = tempoTimeline(score);
   const start = timeline.secondsAt(startTick);
   const end = frames / WAVE_SAMPLE_RATE;
@@ -443,7 +443,13 @@ export async function renderScoreAudio(score: Score, frames: number, startTick =
   const tracks = score.tracks.filter(track => audible.has(track.id) && track.volume !== 0 && (stemId === undefined || track.id === stemId));
   const events = scoreSounds(score, tracks).filter(event => timeline.secondsAt(event.tick) - start < end
     && (event.tick >= startTick || (event.instrument !== 'drums' && event.tick + event.duration > startTick)));
-  if (!events.length || master === 0) return new AudioBuffer({ numberOfChannels: 2, length: frames, sampleRate: WAVE_SAMPLE_RATE });
+  if (!events.length || master === 0) {
+    for (let frame = 0; frame < frames; frame += offlineBlockFrames) {
+      const length = Math.min(offlineBlockFrames, frames - frame);
+      yield { audio: new AudioBuffer({ numberOfChannels: 2, length, sampleRate: WAVE_SAMPLE_RATE }), offset: 0 };
+    }
+    return;
+  }
   events.sort((a, b) => a.tick - b.tick);
   const samples = (await prepareSounds(await fetchBank(), events)).map(sample => ({
     ...sample,
@@ -452,9 +458,9 @@ export async function renderScoreAudio(score: Score, frames: number, startTick =
     cutTime: sample.event.cutAt === undefined ? Infinity : timeline.secondsAt(sample.event.cutAt) - start,
   }));
   let firstSample = 0;
-  async function renderBlock(firstFrame: number, endFrame: number, compressBlock: boolean, blockVolume: number, blockRoom: number) {
+  async function renderBlock(firstFrame: number, endFrame: number) {
     const ctx = new OfflineAudioContext(2, endFrame - firstFrame, WAVE_SAMPLE_RATE);
-    const { bus, disconnect } = mixBus(ctx, compressBlock, blockVolume, blockRoom);
+    const { bus, disconnect } = mixBus(ctx, compress, master, room);
     const cleanups = new Set<() => void>();
     const strips = new Map(tracks.map(track => {
       const strip = makeStrip(ctx, bus);
@@ -492,28 +498,14 @@ export async function renderScoreAudio(score: Score, frames: number, startTick =
       disconnect();
     }
   }
-  if (frames <= offlineBlockFrames) return renderBlock(0, frames, compress, master, room);
-
-  // Use a fresh graph for each block. Discard the preroll so entering sustains
-  // and percussion tails are already established at each splice.
-  const assembled = new AudioBuffer({ numberOfChannels: 2, length: frames, sampleRate: WAVE_SAMPLE_RATE });
-  const finalEffects = compress || room > 0;
   for (let frame = 0; frame < frames; frame += offlineBlockFrames) {
     const first = Math.max(0, frame - offlinePrerollFrames);
     const last = Math.min(frames, frame + offlineBlockFrames);
-    const block = await renderBlock(first, last, false, finalEffects ? 100 : master, 0);
-    for (const channel of [0, 1]) assembled.copyToChannel(block.getChannelData(channel).subarray(frame - first), channel, frame);
+    // Warm up held notes, the room response and the compressor before the
+    // retained frames. Consumers can serialize each block before rendering the next.
+    const audio = await renderBlock(first, last);
+    yield { audio, offset: frame - first };
   }
-  if (!finalEffects) return assembled;
-
-  // Apply shared effects once so their tails and envelope span the block boundaries.
-  const ctx = new OfflineAudioContext(2, frames, WAVE_SAMPLE_RATE);
-  const { bus } = mixBus(ctx, compress, master, room, 1);
-  const source = ctx.createBufferSource();
-  source.buffer = assembled;
-  source.connect(bus);
-  source.start();
-  return ctx.startRendering();
 }
 
 interface PlaybackOptions { loop?: boolean; metronome?: boolean; span?: BarSpan }

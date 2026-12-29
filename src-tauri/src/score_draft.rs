@@ -380,6 +380,13 @@ impl Draft {
         })
     }
 
+    pub fn has_measure(&self, track_id: &str, bar: usize) -> bool {
+        self.current
+            .tracks
+            .iter()
+            .any(|track| track.id == track_id && bar < track.measures.len())
+    }
+
     pub fn edit(&mut self, value: Value, reset: bool) -> Result<Value, String> {
         let proposal: Proposal = serde_json::from_value(value)
             .map_err(|error| format!("Invalid score edit: {error}"))?;
