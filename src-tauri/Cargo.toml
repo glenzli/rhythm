@@ -1,6 +1,6 @@
 [package]
 name = "rhythm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first AI music score co-editor with Codex, audio transcription, and sample-based playback."
 repository = "https://github.com/glenzli/rhythm"
 keywords = ["music", "musicxml", "midi", "codex", "tauri"]

@@ -6,7 +6,7 @@
 
 Rhythm 是一款本地优先的乐谱编辑器。从自己的录音、Demo 或已有乐谱开始，在五线谱上编辑音符，用本地采样试听，再和 Codex 一起校对原录音。左侧管理音轨、小节和音频，中间编辑乐谱，右侧查看会话和修改方案。
 
-[下载 macOS 版（Apple 芯片）](https://github.com/glenzli/rhythm/releases/latest)
+[下载 Rhythm 0.2.0（macOS · Apple 芯片）](https://github.com/glenzli/rhythm/releases/tag/v0.2.0)
 
 ![Rhythm 浅色界面。左侧是音轨和小节，中间是示例乐谱《晨光》，右侧是 Codex 会话。](docs/images/editor.png)
 
@@ -67,7 +67,7 @@ macOS 版可以在播放工具栏打开「MIDI 键盘」，连接后直接用内
 
 ## 安装和本地运行
 
-从 [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest) 下载适用于 Apple 芯片的 DMG，打开后将 Rhythm 拖入「应用程序」。首版未经过 Apple 公证。
+从 [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest) 下载适用于 Apple 芯片的 DMG，打开后将 Rhythm 拖入「应用程序」。安装包采用 ad hoc 签名，尚未经过 Apple 公证。发布页提供 SHA-256 校验值。
 
 从源码运行需要 Node.js 22.12 或更新版本、稳定版 Rust 和对应平台的 Tauri 开发依赖。以下流程已在 macOS 验证，macOS 还需要 Xcode Command Line Tools。
 

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { message as dialogMessage } from '@tauri-apps/plugin-dialog';
+import { version as appVersion } from '../package.json';
 import { audition, usePlayback, WAVE_SAMPLE_RATE } from './music/playback';
 import { formatPeak, safeMasterVolume, type PcmLevels } from './music/levels';
 import { copyMeasureRange, moveMeasureRange, moveSection, pasteMeasureRange, repeatSection, type MeasureClipboard } from './music/measureClipboard';
@@ -1637,6 +1638,6 @@ export default function App() {
         aria-valuenow={Math.floor(mixExportProgress * 100)}>
         {t('正在导出 WAV…')} {mixExportProgress.toLocaleString(language, { style: 'percent', maximumFractionDigits: 0 })}
       </span>}
-      <span className="save-status" role="status" title={saveStatus.detail ? t(saveStatus.detail) : saveStatus.file?.path}><span className={'saved-dot ' + saveStatus.phase}/>{t(saveLabel)}</span><strong>RHYTHM v0.1.0</strong></footer>
+      <span className="save-status" role="status" title={saveStatus.detail ? t(saveStatus.detail) : saveStatus.file?.path}><span className={'saved-dot ' + saveStatus.phase}/>{t(saveLabel)}</span><strong>RHYTHM v{appVersion}</strong></footer>
   </div>;
 }

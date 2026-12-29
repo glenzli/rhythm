@@ -6,7 +6,7 @@
 
 Rhythm is a local-first sheet music editor. Start with your own recording, a demo, or an existing score. Edit notes on the staff, play them back with local samples, and review the recording with Codex. The left panel holds tracks, measures, and audio. The center holds the score, and the right panel shows the conversation and proposed edits.
 
-[Download for macOS (Apple silicon)](https://github.com/glenzli/rhythm/releases/latest)
+[Download Rhythm 0.2.0 for macOS (Apple silicon)](https://github.com/glenzli/rhythm/releases/tag/v0.2.0)
 
 ![Rhythm in dark mode, with tracks on the left, the Morning Light example score in the center, and the Codex conversation on the right.](docs/images/editor-en.png)
 
@@ -67,7 +67,7 @@ On macOS, open **MIDI keyboard** in the transport and connect your keyboard to h
 
 ## Install or run from source
 
-Download the Apple silicon DMG from [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest). Open the disk image and drag Rhythm into Applications. The first release has no Apple notarization.
+Download the Apple silicon DMG from [GitHub Releases](https://github.com/glenzli/rhythm/releases/latest). Open the disk image and drag Rhythm into Applications. The app is ad hoc signed and has no Apple notarization. The release includes a SHA-256 checksum.
 
 To run from source, install Node.js 22.12 or newer, stable Rust, and the Tauri development prerequisites for your platform. The steps below have been validated on macOS, which also requires Xcode Command Line Tools.
 
