@@ -1,10 +1,15 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent, type KeyboardEvent, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent, type KeyboardEvent, type DragEvent, type FocusEvent } from 'react';
 import type { Translate } from '../i18n';
 import { usePreferences } from '../preferences';
-import { eventAt, getTrack, insertPitchAt, replacePitchAt, restReplacementDuration, selectedSlot, durationLabel, moveEvent, noteLabel, PPQ, trackClef, type NoteEvent, type Score, type Selection, type Track } from './score';
+import { eventAt, getTrack, insertPitchAt, replacePitchAt, restReplacementDuration, selectedSlot, durationLabel, moveEvent, noteLabel, noteVoice,
+  PPQ, trackClef, type NoteEvent, type Score, type Selection, type StaffVoice, type Track } from './score';
 import { pitchAfterStaffMove, pitchAtStaffPosition, staffDistance, staffPositionOfPitch, tickAtX, xAtTick, type TimeAnchor } from './staffGeometry';
 
 interface SymbolLayout { x: number; ys: number[] }
+export interface StaffVoiceLayout {
+  notes: Map<number, SymbolLayout>;
+  rests: Map<number, number>;
+}
 export interface StaffMeasureLayout {
   trackId: string;
   bar: number;
@@ -18,8 +23,7 @@ export interface StaffMeasureLayout {
   stepHeight: number;
   anchors: TimeAnchor[];
   playheadAnchors: TimeAnchor[];
-  notes: Map<number, SymbolLayout>;
-  rests: Map<number, number>;
+  voices: Map<StaffVoice, StaffVoiceLayout>;
 }
 
 type DragAxis = 'pitch' | 'time';
@@ -61,6 +65,7 @@ interface DragSession {
 interface Options {
   score: Score;
   tracks: Track[];
+  selection: Selection;
   editable: boolean;
   entryDuration: number | null;
   draggedDuration: number | null;
@@ -73,11 +78,12 @@ interface Options {
 
 export function measureLayoutKey(trackId: string, bar: number) { return `${trackId}:${bar}`; }
 
-function selectionFrom(target: EventTarget | null) {
+function selectionFrom(target: EventTarget | null, defaultVoice: StaffVoice): Selection | null {
   if (!(target instanceof Element)) return null;
   const element = target.closest<SVGElement>('[data-track-id][data-bar]');
   if (!element?.dataset.trackId) return null;
-  return { trackId: element.dataset.trackId, bar: Number(element.dataset.bar), start: Number(element.dataset.start ?? 0) };
+  const voice = element.dataset.voice === undefined ? defaultVoice : element.dataset.voice === '2' ? 2 : 1;
+  return { trackId: element.dataset.trackId, bar: Number(element.dataset.bar), start: Number(element.dataset.start ?? 0), voice };
 }
 
 function svgPoint(svg: SVGSVGElement, clientX: number, clientY: number, rect = svg.getBoundingClientRect()) {
@@ -93,7 +99,11 @@ function measureUnderPointer(layouts: Map<string, StaffMeasureLayout>, clientX: 
   let best: { measure: StaffMeasureLayout; x: number; rowDistance: number; columnDistance: number } | null = null;
   for (const measure of layouts.values()) {
     if (trackId && measure.trackId !== trackId) continue;
-    const rect = rectangles.get(measure.svg) ?? measure.svg.getBoundingClientRect();
+    let rect = rectangles.get(measure.svg);
+    if (!rect) {
+      rect = measure.svg.getBoundingClientRect();
+      rectangles.set(measure.svg, rect);
+    }
     rectangles.set(measure.svg, rect);
     if (!rect.width || !rect.height || clientX < rect.left - 15 || clientX > rect.right + 15) continue;
     if (Math.max(0, rect.top - clientY, clientY - rect.bottom) > 24) continue;
@@ -108,20 +118,21 @@ function measureUnderPointer(layouts: Map<string, StaffMeasureLayout>, clientX: 
   return best;
 }
 
-function restAtX(measure: StaffMeasureLayout, x: number) {
+function restAtX(layout: StaffVoiceLayout | undefined, x: number) {
+  if (!layout) return null;
   let start: number | null = null;
   let distance = 11;
-  for (const [tick, restX] of measure.rests) {
+  for (const [tick, restX] of layout.rests) {
     const gap = Math.abs(restX - x);
     if (gap <= distance) { start = tick; distance = gap; }
   }
   // Neighboring noteheads can be very close in dense measures.
-  if ([...measure.notes.values()].some(note => Math.abs(note.x - x) < distance)) return null;
+  if ([...layout.notes.values()].some(note => Math.abs(note.x - x) < distance)) return null;
   return start;
 }
 
 function sameEdit(a: Selection, aPitches: number[], b: Selection, bPitches: number[]) {
-  return a.trackId === b.trackId && a.bar === b.bar && a.start === b.start
+  return a.trackId === b.trackId && a.bar === b.bar && a.start === b.start && noteVoice(a) === noteVoice(b)
     && aPitches.length === bPitches.length && aPitches.every((pitch, index) => pitch === bPitches[index]);
 }
 
@@ -131,7 +142,7 @@ function locationLabel(selection: Selection, meter: Score['meter'], t: Translate
   return t('第 {n} 小节', { n: selection.bar + 1 }) + ' · ' + t('{n} 拍', { n: beat });
 }
 
-export function useStaffInteraction({ score, tracks, editable, entryDuration, draggedDuration, layouts, onSelect, onSelectRange, onMove, onInsert }: Options) {
+export function useStaffInteraction({ score, tracks, selection, editable, entryDuration, draggedDuration, layouts, onSelect, onSelectRange, onMove, onInsert }: Options) {
   const { t } = usePreferences();
   const root = useRef<HTMLDivElement>(null);
   const session = useRef<DragSession | null>(null);
@@ -141,6 +152,7 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
   const ignoreClick = useRef(false);
   const [preview, setPreview] = useState<StaffPreview | null>(null);
   const visibleStaffIds = JSON.stringify(tracks.map(track => track.id));
+  const entryVoice = noteVoice(selection);
 
   function clearHover() {
     if (!hover.current) return;
@@ -167,9 +179,9 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     const target = measureUnderPointer(layouts, clientX, clientY, 0);
     if (!target) return null;
     const { measure } = target;
-    const hit = selectionFrom(document.elementFromPoint(clientX, clientY));
+    const hit = selectionFrom(document.elementFromPoint(clientX, clientY), entryVoice);
     return hit && hit.trackId === measure.trackId && hit.bar === measure.bar ? hit
-      : { trackId: measure.trackId, bar: measure.bar, start: 0 };
+      : { trackId: measure.trackId, bar: measure.bar, start: 0, voice: entryVoice };
   }
 
   useEffect(() => {
@@ -198,12 +210,12 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     if (drag && (drag.score !== score || !tracks.some(track => track.id === drag.origin.trackId) || !editable || entryDuration !== null)) finish();
     entryPress.current = null;
     clearHover();
-  }, [score, visibleStaffIds, editable, entryDuration, draggedDuration]);
+  }, [score, visibleStaffIds, editable, entryDuration, draggedDuration, entryVoice]);
 
   function updateEntryPreview(clientX: number, clientY: number, duration = entryDuration, replace = false) {
     if (duration === null || !editable) return null;
     const hit = document.elementFromPoint(clientX, clientY)?.closest<SVGElement>('.staff-symbol');
-    const hitSelection = hit && selectionFrom(hit);
+    const hitSelection = hit && selectionFrom(hit, entryVoice);
     const measure = (hitSelection && layouts.get(measureLayoutKey(hitSelection.trackId, hitSelection.bar)))
       || measureUnderPointer(layouts, clientX, clientY, 0)?.measure;
     if (!measure) {
@@ -212,9 +224,10 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     }
     const track = getTrack(score, measure.trackId);
     const point = svgPoint(measure.svg, clientX, clientY);
+    const voiceLayout = measure.voices.get(entryVoice);
     const direct = hitSelection && hitSelection.trackId === track.id && hitSelection.bar === measure.bar
-      && (replace || hit?.dataset.rest === 'true') ? hitSelection.start : null;
-    const snapped = direct ?? restAtX(measure, point.x);
+      && (replace || hit?.dataset.rest === 'true' || noteVoice(hitSelection) !== entryVoice) ? hitSelection.start : null;
+    const snapped = direct ?? restAtX(voiceLayout, point.x);
     const upper = Math.max(20, measure.topLine - 8 * measure.stepHeight);
     const lower = Math.min(measure.svg.viewBox.baseVal.height, measure.bottomLine + 8 * measure.stepHeight);
     if ((snapped === null && (point.x < measure.noteStart || point.x > measure.noteEnd)) || point.y < upper || point.y > lower) {
@@ -225,7 +238,7 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     const step = Math.round((measure.bottomLine - point.y) / measure.stepHeight);
     const pitch = pitchAtStaffPosition(step, score.key, track.instrument, trackClef(track));
     const pitches = [pitch];
-    const destination = { trackId: track.id, bar: measure.bar, start: snapped ?? tickAtX(measure.anchors, point.x) };
+    const destination = { trackId: track.id, bar: measure.bar, start: snapped ?? tickAtX(measure.anchors, point.x), voice: entryVoice };
     const replacingRest = selectedSlot(score, destination)?.rest === true;
     const replacing = replace || replacingRest;
     const actualDuration = replacingRest ? restReplacementDuration(score, destination, duration) : duration;
@@ -241,7 +254,7 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     const position = track.instrument === 'drums' ? staffPositionOfPitch(pitch, score.key, track.instrument, trackClef(track)) : step;
     hover.current = {
       destination, axis: 'entry', pitches, duration: actualDuration, requestedDuration: duration, replace: replacing,
-      x: measure.rests.get(destination.start) ?? xAtTick(measure.anchors, destination.start), ys: [measure.bottomLine - position * measure.stepHeight],
+      x: voiceLayout?.rests.get(destination.start) ?? xAtTick(measure.anchors, destination.start), ys: [measure.bottomLine - position * measure.stepHeight],
       topLine: measure.topLine, bottomLine: measure.bottomLine, stepHeight: measure.stepHeight,
       label: error ? t(error) : [noteLabel(track, pitches, t), t(durationLabel(actualDuration)),
         replacingRest ? t('替换休止符') : locationLabel(destination, score.meter, t)].join(' · '),
@@ -254,7 +267,7 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
   function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (!event.isPrimary || event.button !== 0 || session.current || rangePress.current) return;
     ignoreClick.current = false;
-    const origin = selectionFrom(event.target) ?? selectionAt(event.clientX, event.clientY);
+    const origin = selectionFrom(event.target, entryVoice) ?? selectionAt(event.clientX, event.clientY);
     const hitSymbol = event.target instanceof Element ? event.target.closest<SVGElement>('.staff-symbol') : null;
     const noteGlyph = hitSymbol?.dataset.rest === 'false';
     if (editable && origin && (event.shiftKey || (entryDuration === null && !noteGlyph))) {
@@ -273,11 +286,11 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
     if (!editable || !(event.target instanceof Element)) return;
     const group = event.target.closest<SVGElement>('.staff-symbol');
     if (!group) return;
-    const noteOrigin = selectionFrom(group);
+    const noteOrigin = selectionFrom(group, entryVoice);
     if (!noteOrigin) return;
     const note = eventAt(score, noteOrigin);
     const measure = layouts.get(measureLayoutKey(noteOrigin.trackId, noteOrigin.bar));
-    const symbol = measure?.notes.get(noteOrigin.start);
+    const symbol = measure?.voices.get(noteVoice(noteOrigin))?.notes.get(noteOrigin.start);
     if (!note || !measure || !symbol) return;
 
     const rect = measure.svg.getBoundingClientRect();
@@ -335,9 +348,10 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
       }
       measure = target.measure;
       const rest = document.elementFromPoint(event.clientX, event.clientY)?.closest<SVGElement>('.staff-symbol[data-rest="true"]');
-      const start = rest && rest.dataset.trackId === track.id && Number(rest.dataset.bar) === measure.bar
+      const voice = noteVoice(drag.origin);
+      const start = rest && rest.dataset.trackId === track.id && Number(rest.dataset.bar) === measure.bar && Number(rest.dataset.voice) === voice
         ? Number(rest.dataset.start) : tickAtX(measure.anchors, target.x);
-      destination = { trackId: track.id, bar: measure.bar, start };
+      destination = { trackId: track.id, bar: measure.bar, start, voice };
       x = xAtTick(measure.anchors, start);
       ys = ys.map(y => y + measure.topLine - drag.measure.topLine);
     }
@@ -431,17 +445,23 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
       if (target) onInsert(target.destination, target.requestedDuration ?? target.duration, target.pitches[0], target.replace);
       return;
     }
-    const next = selectionFrom(event.target);
+    const next = selectionFrom(event.target, entryVoice);
     if (next) onSelect(next, event.shiftKey);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key !== 'Enter' && event.key !== ' ') return;
-    const next = selectionFrom(event.target);
+    const next = selectionFrom(event.target, entryVoice);
     if (next) {
       event.preventDefault();
       onSelect(next, event.shiftKey);
     }
+  }
+
+  function onFocus(event: FocusEvent<HTMLDivElement>) {
+    if (!editable || entryDuration !== null || !event.target.matches('.staff-symbol:focus-visible')) return;
+    const next = selectionFrom(event.target, entryVoice);
+    if (next) onSelect(next);
   }
 
   function onDragOver(event: DragEvent<HTMLDivElement>) {
@@ -465,6 +485,6 @@ export function useStaffInteraction({ score, tracks, editable, entryDuration, dr
 
   return {
     root, preview, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onPointerLeave,
-    onLostPointerCapture: onPointerCancel, onClick, onKeyDown, onDragOver, onDrop, onDragLeave,
+    onLostPointerCapture: onPointerCancel, onClick, onKeyDown, onFocus, onDragOver, onDrop, onDragLeave,
   };
 }

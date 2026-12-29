@@ -1,10 +1,156 @@
 import { describe, expect, it } from 'vitest';
-import { addPianoHand, applyProposal, barCount, barTicks, blankScore, exampleScore, insertPitchAt, moveEvent, removeTrack,
-  slots, staffTracks, trackClef, validateScore, withInstrument, writeEvent, replacePitchAt, measureRange, clearMeasureRange, transposeMeasureRange } from './score';
+import { addPianoHand, applyProposal, audibleTrackIds, barCount, barTicks, blankScore, eventAt, exampleScore, insertPitchAt, masterVolume, moveEvent, removeTrack,
+  attackVelocity, setNoteVelocity, sustainedNotes, slots, staffTracks, trackClef, validateScore, withInstrument, writeEvent, replacePitchAt,
+  measureRange, clearMeasureRange, transposeMeasureRange } from './score';
 import { midiFile, musicXml } from './export';
 import { scoreSounds } from './playback';
 
 describe('Rhythm score contract', () => {
+  it('defaults legacy scores to unity and keeps a saved master fader within its range', () => {
+    const score = blankScore();
+    expect(masterVolume(validateScore(score))).toBe(100);
+    for (const value of [0, 50, 123.9, 200]) {
+      expect(masterVolume(validateScore({ ...score, masterVolume: value }))).toBe(value);
+    }
+    for (const invalid of [-1, 201, 2.55, null]) {
+      expect(() => validateScore({ ...score, masterVolume: invalid })).toThrow('总音量无效');
+    }
+  });
+
+  it('keeps older scores centered at unity and applies solo only to unmuted tracks', () => {
+    const score = blankScore();
+    const [right, left] = score.tracks;
+    right.measures[0] = [{ start: 0, duration: 480, pitches: [64] }];
+    left.measures[0] = [{ start: 0, duration: 480, pitches: [48] }];
+    expect(validateScore(score)).toBe(score);
+    expect([...audibleTrackIds(score.tracks)]).toEqual([right.id, left.id]);
+    right.solo = true;
+    expect(scoreSounds(score).map(note => note.trackId)).toEqual([right.id]);
+    left.solo = true;
+    expect([...audibleTrackIds(score.tracks)]).toEqual([right.id, left.id]);
+    right.muted = true;
+    left.solo = false;
+    expect(scoreSounds(score).map(note => note.trackId)).toEqual([left.id]);
+    left.volume = 101;
+    expect(() => validateScore(score)).toThrow('混音设置无效');
+    left.volume = 80;
+    left.pan = -101;
+    expect(() => validateScore(score)).toThrow('混音设置无效');
+  });
+
+  it('uses separate MusicXML playback channels for independently mixed piano hands', () => {
+    const score = blankScore();
+    const [right, left] = score.tracks;
+    right.measures[0] = [{ start: 0, duration: 480, pitches: [64] }];
+    left.measures[0] = [{ start: 0, duration: 480, pitches: [48] }];
+    right.volume = 48;
+    right.pan = -100;
+    right.solo = true;
+    const xml = musicXml(score);
+    expect(xml).toContain('<staves>2</staves>');
+    expect(xml).toContain('<midi-instrument id="P1-I"><midi-channel>1</midi-channel><midi-program>1</midi-program><volume>48</volume><pan>-90</pan>');
+    expect(xml).toContain('<midi-instrument id="P1-I1"><midi-channel>2</midi-channel><midi-program>1</midi-program><volume>0</volume>');
+    expect(xml).toContain('<instrument id="P1-I"/>');
+    expect(xml).toContain('<instrument id="P1-I1"/>');
+  });
+
+  it('edits the originating velocity of a tied note and keeps distinct chord dynamics after a move', () => {
+    const score = blankScore();
+    const track = score.tracks[0];
+    track.measures[0] = [{ start: 1440, duration: 480, pitches: [64] }];
+    track.measures[1] = [{ start: 0, duration: 480, pitches: [64, 67], tieFromPrevious: [64], velocities: [84, 103] }];
+    const selection = { trackId: track.id, bar: 1, start: 0 };
+    const edited = setNoteVelocity(score, selection, 64, 45);
+    expect(attackVelocity(edited, selection, 64)).toBe(45);
+    expect(sustainedNotes(edited.tracks[0], barTicks(score.meter))[0]).toMatchObject({
+      pitch: 64, tick: 1440, duration: 960, velocity: 45,
+    });
+    expect(musicXml(edited)).toContain('<note dynamics="50.00">');
+    const movedTo = { ...selection, bar: 2 };
+    const moved = moveEvent(edited, selection, movedTo, [65, 68]);
+    expect(eventAt(moved, movedTo)).toMatchObject({ pitches: [65, 68], velocities: [45, 103] });
+    expect(() => setNoteVelocity(score, selection, 64, 128)).toThrow('力度须介于 1–127');
+  });
+
+  it('keeps velocities when a proposal preserves a note and lets explicit values change them', () => {
+    const score = blankScore();
+    const track = score.tracks[0];
+    track.measures[0] = [{ start: 0, duration: 480, pitches: [60], velocities: [58] }];
+    const event = { start: 0, duration: 960, pitches: [60] };
+    const apply = (velocities: number[] | null) => applyProposal(score, {
+      title: null, bpm: null, appendBars: 0,
+      measures: [{ trackId: track.id, bar: 0, events: [{ ...event, velocities }] }],
+    }).tracks[0].measures[0][0].velocities;
+    expect(apply(null)).toEqual([58]);
+    expect(apply([84])).toEqual([84]);
+  });
+  it('edits, moves and removes overlapping notes independently on one staff', () => {
+    const empty = blankScore();
+    const trackId = empty.tracks[1].id;
+    const upper = { trackId, bar: 0, start: 0 };
+    const lower = { ...upper, voice: 2 as const };
+    const held = writeEvent(empty, lower, 1920, [48]);
+    const scored = insertPitchAt(held, upper, 240, 55);
+    const moved = moveEvent(scored, upper, { ...upper, start: 480 }, [57]);
+    expect(eventAt(moved, upper)).toBeUndefined();
+    expect(eventAt(moved, lower)).toEqual({ start: 0, duration: 1920, pitches: [48], voice: 2 });
+    expect(slots(moved.tracks[1].measures[0], 1920).filter(slot => !slot.rest).map(slot => slot.pitches)).toEqual([[57]]);
+    expect(() => insertPitchAt(moved, { ...lower, start: 720 }, 240, 50)).toThrow('目标时段已被占用');
+    expect(() => moveEvent(moved, { ...upper, start: 480 }, { ...lower, start: 480 }, [57])).toThrow('目标时段已被占用');
+    const removed = writeEvent(moved, lower, 1920, []);
+    expect(eventAt(removed, { ...upper, start: 480 })?.pitches).toEqual([57]);
+    expect(eventAt(removed, lower)).toBeUndefined();
+  });
+
+  it('keeps a sounding tie in its own voice even when another voice has the same pitch', () => {
+    const score = blankScore();
+    const [right] = score.tracks;
+    right.measures[0] = [
+      { start: 0, duration: 1920, pitches: [64], voice: 2 },
+      { start: 1440, duration: 480, pitches: [64] },
+    ];
+    right.measures[1] = [
+      { start: 0, duration: 240, pitches: [64], tieFromPrevious: [64] },
+      { start: 0, duration: 960, pitches: [64], voice: 2, tieFromPrevious: [64] },
+    ];
+    expect(scoreSounds(validateScore(score)).map(({ tick, duration }) => [tick, duration])).toEqual([[0, 2880], [1440, 720]]);
+  });
+
+  it('sustains only the tied pitch of a chord and preserves its following reattack', () => {
+    const score = blankScore();
+    const [right] = score.tracks;
+    right.measures[0] = [{ start: 1440, duration: 480, pitches: [64] }];
+    right.measures[1] = [
+      { start: 0, duration: 720, pitches: [64, 67], tieFromPrevious: [64] },
+      { start: 720, duration: 240, pitches: [64] },
+    ];
+    expect(scoreSounds(validateScore(score)).map(({ tick, duration, pitch }) => ({ tick, duration, pitch }))).toEqual([
+      { tick: 1440, duration: 1200, pitch: 64 },
+      { tick: 1920, duration: 720, pitch: 67 },
+      { tick: 2640, duration: 240, pitch: 64 },
+    ]);
+    const xml = musicXml(score);
+    expect(xml.match(/<tie type="(start|stop)"\/>/g)).toEqual(['<tie type="start"/>', '<tie type="stop"/>']);
+    expect(xml.match(/<tied type="(start|stop)"\/>/g)).toEqual(['<tied type="start"/>', '<tied type="stop"/>']);
+  });
+
+  it('preserves valid ties on scoped edits and prunes a broken endpoint without changing history', () => {
+    const score = blankScore();
+    const [right, left] = score.tracks;
+    right.measures[0] = [{ start: 1440, duration: 480, pitches: [64] }];
+    right.measures[1] = [{ start: 0, duration: 480, pitches: [64, 67], tieFromPrevious: [64] }];
+    const edited = applyProposal(score, { title: null, bpm: null, appendBars: 0, measures: [
+      { trackId: right.id, bar: 1, events: [{ start: 0, duration: 480, pitches: [64, 69] }] },
+    ] }, { trackIds: [right.id], startBar: 1, endBar: 1 });
+    expect(edited.tracks[0].measures[1][0].tieFromPrevious).toEqual([64]);
+    const broken = writeEvent(edited, { trackId: right.id, bar: 0, start: 1440 }, 480, [65]);
+    expect(broken.tracks[0].measures[1][0].tieFromPrevious).toBeUndefined();
+    expect(broken.tracks[1]).toBe(edited.tracks[1]);
+    expect(score.tracks[0].measures[1][0].tieFromPrevious).toEqual([64]);
+    expect(score.tracks[1]).toBe(left);
+    const transposed = transposeMeasureRange(score, { trackIds: [right.id], startBar: 0, endBar: 1 }, 2);
+    expect(transposed.tracks[0].measures[1][0].tieFromPrevious).toEqual([66]);
+  });
   it('exports G minor with two flats and a raised F-sharp leading tone', () => {
     const score = { ...blankScore(), key: 'Gm' as const };
     const edited = writeEvent(score, { trackId: score.tracks[0].id, bar: 0, start: 0 }, 480, [66, 70]);
@@ -135,7 +281,8 @@ describe('Rhythm score contract', () => {
     const paired = addPianoHand(original, source.trackId, true);
     expect(paired.tracks[0].measures[0][0]).toEqual({ start: 0, duration: 480, pitches: [60, 65] });
     expect(paired.tracks[1].measures[0][0]).toEqual({ start: 0, duration: 480, pitches: [41, 53] });
-    const sortedSounds = (value: typeof score) => scoreSounds(value).sort((a, b) => a.tick - b.tick || a.pitch - b.pitch || a.duration - b.duration);
+    const sortedSounds = (value: typeof score) => scoreSounds(value).map(({ trackId: _, ...sound }) => sound)
+      .sort((a, b) => a.tick - b.tick || a.pitch - b.pitch || a.duration - b.duration);
     expect(sortedSounds(paired)).toEqual(sortedSounds(original));
     expect(original.tracks[0].measures[0][0].pitches).toEqual([41, 53, 60, 65]);
   });

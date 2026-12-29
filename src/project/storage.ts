@@ -410,21 +410,27 @@ export function chooseProjectSavePath(title: string, file: ProjectFile | null, t
   return save({ defaultPath: file?.path ?? safeName(title) + '.rhythm', filters: [{ name: t('Rhythm 项目'), extensions: ['rhythm'] }] });
 }
 
-export async function saveFile(title: string, extension: string, mime: string, content: string | Uint8Array) {
-  const name = safeName(title) + '.' + extension;
-  if (isTauri()) {
-    const path = await save({ defaultPath: name, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
-    if (!path) return false;
-    const bytes = typeof content === 'string' ? encoder.encode(content) : content;
-    await writeDocument(path, bytes);
-    return true;
-  }
-  const blob = new Blob([typeof content === 'string' ? content : Uint8Array.from(content)], { type: mime });
+export function chooseExportPath(title: string, extension: string) {
+  return save({ defaultPath: safeName(title) + '.' + extension, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
+}
+
+export function downloadFile(title: string, extension: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = name;
+  link.download = safeName(title) + '.' + extension;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function saveFile(title: string, extension: string, mime: string, content: string | Uint8Array) {
+  if (isTauri()) {
+    const path = await chooseExportPath(title, extension);
+    if (!path) return false;
+    const bytes = typeof content === 'string' ? encoder.encode(content) : content;
+    await writeDocument(path, bytes);
+  } else {
+    downloadFile(title, extension, new Blob([typeof content === 'string' ? content : Uint8Array.from(content)], { type: mime }));
+  }
   return true;
 }

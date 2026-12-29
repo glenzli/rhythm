@@ -2518,6 +2518,7 @@ name = "rhythm"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "objc2-app-kit",
  "png 0.17.16",
  "rustfft",

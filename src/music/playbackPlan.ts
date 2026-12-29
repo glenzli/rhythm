@@ -5,6 +5,7 @@ export interface PlaybackWindow { start: number; end: number }
 
 export function proposalBarSpan(score: Score, proposal: ScoreProposal): BarSpan | undefined {
   if ((proposal.bpm != null && proposal.bpm !== score.bpm)
+    || proposal.tempoChanges != null
     || (proposal.meter != null && proposal.meter !== score.meter)
     || (proposal.key != null && proposal.key !== score.key)) return;
   const bars = proposal.measures.map(edit => edit.bar);
@@ -32,23 +33,27 @@ interface QueuedSample<T> { sample: T; at: number; remaining: number; elapsed: n
 
 /** A cursor through sorted note events on the audio clock, including the next loop before it starts. */
 export class PlaybackPlan<T extends TimedSample> {
-  private readonly samples: T[];
+  private readonly events: { sample: T; start: number; end: number }[];
+  private readonly window: PlaybackWindow;
   private index = 0;
   private origin = 0;
   private from: number;
 
-  constructor(samples: T[], private readonly window: PlaybackWindow, from: number, private readonly loop: boolean) {
-    this.from = from;
-    this.samples = samples.filter(({ event }) => event.tick < window.end && event.tick + event.duration > window.start)
-      .sort((a, b) => a.event.tick - b.event.tick);
+  constructor(samples: T[], window: PlaybackWindow, from: number, private readonly loop: boolean,
+    timeAtTick = (tick: number) => tick) {
+    this.window = { start: timeAtTick(window.start), end: timeAtTick(window.end) };
+    this.from = timeAtTick(from);
+    this.events = samples.filter(({ event }) => event.tick < window.end && event.tick + event.duration > window.start)
+      .map(sample => ({ sample, start: timeAtTick(sample.event.tick), end: timeAtTick(sample.event.tick + sample.event.duration) }))
+      .sort((a, b) => a.start - b.start);
   }
 
   take(until: number, now: number): QueuedSample<T>[] {
     const queued: QueuedSample<T>[] = [];
     while (true) {
       const passEnd = this.origin + this.window.end - this.from;
-      const sample = this.samples[this.index];
-      if (!sample) {
+      const event = this.events[this.index];
+      if (!event) {
         if (!this.loop || passEnd > until) return queued;
         const span = this.window.end - this.window.start;
         // A suspended window can miss multiple loops. Resume on the current pass.
@@ -58,15 +63,15 @@ export class PlaybackPlan<T extends TimedSample> {
         continue;
       }
 
-      const { tick, duration, instrument } = sample.event;
+      const { sample, start: tick, end } = event;
       const start = Math.max(tick, this.from);
       const due = this.origin + start - this.from;
       if (due > until) return queued;
       this.index++;
-      if (instrument === 'drums' && tick < this.from) continue;
+      if (sample.event.instrument === 'drums' && tick < this.from) continue;
       const at = Math.max(due, now);
       const elapsed = start - tick + at - due;
-      const remaining = Math.min(tick + duration, this.window.end) - tick - elapsed;
+      const remaining = Math.min(end, this.window.end) - tick - elapsed;
       if (remaining > 0) queued.push({ sample, at, remaining, elapsed, passEnd });
     }
   }

@@ -1,19 +1,17 @@
-import { NOTE_GRID, pitchNameForKey, type Instrument, type KeySignature, type StaffClef } from './score';
+import { drumKit, keyAccidental, NOTE_GRID, pitchNameForKey, type Instrument, type KeySignature, type StaffClef } from './score';
 
-const drumKeys: Record<number, string> = { 36: 'f/4', 38: 'c/5', 42: 'g/5/x', 46: 'a/5/x' };
+const drumPitches = Object.keys(drumKit).map(Number);
 const letters = 'CDEFGAB';
 const naturalPitches = [0, 2, 4, 5, 7, 9, 11];
 function bottomStaffStep(clef: StaffClef) {
   return clef === 'bass' ? 2 * 7 + letters.indexOf('G') : 4 * 7 + letters.indexOf('E');
 }
-const keyAccidentals: Record<KeySignature, Partial<Record<string, number>>> = {
-  C: {}, Am: {},
-  G: { F: 1 }, D: { F: 1, C: 1 }, A: { F: 1, C: 1, G: 1 },
-  F: { B: -1 }, Bb: { B: -1, E: -1 }, Gm: { B: -1, E: -1 }, Eb: { B: -1, E: -1, A: -1 },
-};
 
 export function notationKey(pitch: number, key: KeySignature, instrument: Instrument) {
-  if (instrument === 'drums') return drumKeys[pitch];
+  if (instrument === 'drums') {
+    const { step, octave, cymbal } = drumKit[pitch];
+    return `${step.toLowerCase()}/${octave}${cymbal ? '/x' : ''}`;
+  }
   const name = pitchNameForKey(pitch, key);
   return name.slice(0, -1).toLowerCase() + '/' + name.slice(-1);
 }
@@ -27,7 +25,7 @@ function staffStep(pitch: number, key: KeySignature, instrument: Instrument) {
 function pitchForStep(target: number, key: KeySignature, instrument: Instrument, preferredDrum = 36) {
   if (instrument === 'drums') {
     let closest = preferredDrum;
-    for (const candidate of Object.keys(drumKeys).map(Number)) {
+    for (const candidate of drumPitches) {
       if (Math.abs(staffStep(candidate, key, instrument) - target) < Math.abs(staffStep(closest, key, instrument) - target)) {
         closest = candidate;
       }
@@ -37,7 +35,7 @@ function pitchForStep(target: number, key: KeySignature, instrument: Instrument,
 
   const octave = Math.floor(target / 7);
   const degree = target - octave * 7;
-  const accidental = keyAccidentals[key][letters[degree]] ?? 0;
+  const accidental = keyAccidental(key, letters[degree]);
   return (octave + 1) * 12 + naturalPitches[degree] + accidental;
 }
 

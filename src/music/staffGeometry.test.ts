@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pitchAfterStaffMove, pitchAtStaffPosition, playheadAnchors, scoreTickPosition, staffDistance, staffPositionOfPitch, tickAtX, xAtTick } from './staffGeometry';
+import { notationKey, pitchAfterStaffMove, pitchAtStaffPosition, playheadAnchors, scoreTickPosition, staffDistance, staffPositionOfPitch, tickAtX, xAtTick } from './staffGeometry';
 
 describe('Staff position mapping', () => {
   it('maps clicked lines, spaces and ledger lines to pitches in the current key', () => {
@@ -28,11 +28,27 @@ describe('Staff position mapping', () => {
     expect(pitchAfterStaffMove(60, -1, 'C', 'piano')).toBe(59);
   });
 
+  it('spells extreme key signatures at the correct octave and retains the minor leading tone', () => {
+    expect(notationKey(59, 'Cb', 'piano')).toBe('cb/4');
+    expect(notationKey(60, 'C#', 'piano')).toBe('b#/3');
+    expect(notationKey(67, 'G#m', 'piano')).toBe('f##/4');
+    expect(pitchAtStaffPosition(-2, 'Cb', 'piano')).toBe(59);
+    expect(staffPositionOfPitch(59, 'Cb', 'piano')).toBe(-2);
+  });
+
   it('snaps percussion to a supported drum sound', () => {
     expect(pitchAfterStaffMove(36, 1, 'C', 'drums')).toBe(36);
     expect(pitchAfterStaffMove(36, 4, 'C', 'drums')).toBe(38);
     expect(pitchAfterStaffMove(42, 1, 'C', 'drums')).toBe(46);
     expect(staffDistance(36, 38, 'C', 'drums')).toBe(4);
+  });
+
+  it('gives toms and cymbals separate staff positions and the correct notehead shapes', () => {
+    const pitches = [45, 50, 49, 51];
+    expect(pitches.map(pitch => notationKey(pitch, 'C', 'drums'))).toEqual(['a/4', 'e/5', 'b/5/x', 'f/5/x']);
+    const positions = pitches.map(pitch => staffPositionOfPitch(pitch, 'C', 'drums', 'percussion'));
+    expect(new Set(positions).size).toBe(pitches.length);
+    expect(positions.map(position => pitchAtStaffPosition(position, 'C', 'drums', 'percussion'))).toEqual(pitches);
   });
 
   it('snaps nonuniform VexFlow spacing to sixteenth-note positions', () => {

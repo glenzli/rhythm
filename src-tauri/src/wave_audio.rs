@@ -1,3 +1,4 @@
+use crate::score_draft::{seconds_at, valid_tempo_changes, TempoChange, MAX_BARS};
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -299,6 +300,8 @@ fn valid_reference_wav(bytes: &[u8], frames: u64) -> bool {
 struct ScoreTiming {
     title: String,
     bpm: u32,
+    #[serde(rename = "tempoChanges", default)]
+    tempo_changes: Vec<TempoChange>,
     meter: String,
     tracks: Vec<ScoreTrack>,
 }
@@ -308,6 +311,8 @@ struct ScoreTrack {
     id: String,
     name: String,
     muted: bool,
+    #[serde(default)]
+    solo: bool,
     measures: Vec<IgnoredAny>,
 }
 
@@ -399,13 +404,17 @@ impl PendingExport {
             _ => return Err("Wave 导出的乐谱无效".into()),
         };
         let mut ids = HashSet::new();
+        let capacity = numerator * 1920 / denominator;
         let bars = timing
             .tracks
             .first()
             .map_or(0, |track| track.measures.len());
-        if !(1..=64).contains(&bars)
+        let soloing = timing.tracks.iter().any(|track| track.solo && !track.muted);
+        let audible = |track: &ScoreTrack| !track.muted && (!soloing || track.solo);
+        if !(1..=MAX_BARS).contains(&bars)
             || timing.tracks.len() > 12
             || !(30..=300).contains(&timing.bpm)
+            || !valid_tempo_changes(&timing.tempo_changes, bars as u32 * capacity)
             || !valid_text(&timing.title, 256)
             || bar_count == 0
             || first_bar
@@ -414,7 +423,7 @@ impl PendingExport {
             || timing.tracks.iter().any(|track| {
                 track.measures.len() != bars
                     || track.id.is_empty()
-                    || (!track.muted
+                    || (audible(track)
                         && (!valid_text(&track.id, 128) || !valid_text(&track.name, 80)))
                     || !ids.insert(&track.id)
             })
@@ -424,7 +433,7 @@ impl PendingExport {
         let tracks: Vec<_> = timing
             .tracks
             .into_iter()
-            .filter(|track| !track.muted)
+            .filter(audible)
             .enumerate()
             .map(|(index, track)| Stem {
                 id: track.id,
@@ -436,10 +445,17 @@ impl PendingExport {
         if tracks.is_empty() {
             return Err("没有可导出的未静音音轨".into());
         }
-        let divisor = u64::from(denominator * timing.bpm);
         // Wave places clips on an integer-millisecond timeline even for a standalone package.
-        let score_ms =
-            (bar_count as u64 * u64::from(numerator * 4 * 60 * 1000) + divisor / 2) / divisor;
+        let start_tick = first_bar as u32 * capacity;
+        let end_tick = start_tick + bar_count as u32 * capacity;
+        let time_at = |tick| seconds_at(timing.bpm, &timing.tempo_changes, tick);
+        let score_ms = ((time_at(end_tick) - time_at(start_tick)) * 1_000.0).round() as u64;
+        let first_tempo = timing
+            .tempo_changes
+            .iter()
+            .rev()
+            .find(|mark| mark.tick <= start_tick)
+            .map_or(timing.bpm, |mark| mark.bpm);
         let frames = task.map_or(score_ms * FRAMES_PER_MS, |task| task.frames);
         if (frames * FRAME_BYTES + RIFF_METADATA_BYTES) * tracks.len() as u64 > MAX_PACKAGE_BYTES {
             return Err("Wave 分轨包不能超过 8 GiB".into());
@@ -465,7 +481,7 @@ impl PendingExport {
                 score_sha256: hash(&snapshot),
                 first_bar,
                 bar_count,
-                tempo_bpm: timing.bpm,
+                tempo_bpm: first_tempo,
                 meter_numerator: numerator,
                 meter_denominator: denominator,
             },
@@ -639,6 +655,141 @@ pub async fn abort_wave_export(exports: State<'_, Exports>, id: String) -> Resul
     tauri::async_runtime::spawn_blocking(move || drop(export))
         .await
         .map_err(|error| error.to_string())
+}
+
+struct PendingMixExport {
+    id: String,
+    destination: PathBuf,
+    file: NamedTempFile,
+    written: u64,
+    pcm_bytes: u64,
+}
+
+impl PendingMixExport {
+    fn new(path: &Path, frames: u64) -> Result<Self, String> {
+        let max_frames = MAX_BARS as u64 * 4 * 60 * u64::from(SAMPLE_RATE) / 30;
+        if !(1..=max_frames).contains(&frames) {
+            return Err("WAV 混音长度无效".into());
+        }
+        if !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            return Err("请选择 WAV 文件路径".into());
+        }
+        let parent = path.parent().ok_or("请选择 WAV 文件路径")?;
+        let name = path.file_name().ok_or("请选择 WAV 文件路径")?;
+        let parent = fs::canonicalize(parent).map_err(io_error)?;
+        let mut file = NamedTempFile::new_in(&parent).map_err(io_error)?;
+        file.write_all(&wav_header(frames)).map_err(io_error)?;
+        Ok(Self {
+            id: Uuid::new_v4().to_string(),
+            destination: parent.join(name),
+            file,
+            written: 0,
+            pcm_bytes: frames * FRAME_BYTES,
+        })
+    }
+
+    fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        let len = bytes.len() as u64;
+        if offset != self.written
+            || len == 0
+            || len % FRAME_BYTES != 0
+            || bytes.len() > MAX_CHUNK
+            || len > self.pcm_bytes - self.written
+        {
+            return Err("WAV 混音数据不连续或大小无效".into());
+        }
+        self.file.write_all(bytes).map_err(io_error)?;
+        self.written += len;
+        Ok(())
+    }
+
+    fn publish(self) -> Result<(), String> {
+        if self.written != self.pcm_bytes {
+            return Err("WAV 混音尚未写完".into());
+        }
+        self.file.as_file().sync_all().map_err(io_error)?;
+        self.file
+            .persist(self.destination)
+            .map_err(|error| io_error(error.error))?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct MixExports(Arc<Mutex<Option<PendingMixExport>>>);
+
+#[tauri::command]
+pub fn begin_mix_export(
+    exports: State<'_, MixExports>,
+    path: String,
+    frames: u64,
+) -> Result<String, String> {
+    let mut slot = exports.0.lock().map_err(|_| "WAV 导出状态不可用")?;
+    if slot.is_some() {
+        return Err("已有 WAV 混音正在导出".into());
+    }
+    let export = PendingMixExport::new(Path::new(&path), frames)?;
+    let id = export.id.clone();
+    *slot = Some(export);
+    Ok(id)
+}
+
+#[tauri::command]
+pub async fn write_mix_chunk(
+    exports: State<'_, MixExports>,
+    request: Request<'_>,
+) -> Result<(), String> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("WAV 混音数据头无效")
+    };
+    let id = header("x-rhythm-wave-id")?.to_owned();
+    let offset = header("x-rhythm-wave-offset")?
+        .parse()
+        .map_err(|_| "WAV 混音数据头无效")?;
+    let bytes = match request.body() {
+        InvokeBody::Raw(bytes) if bytes.len() <= MAX_CHUNK => bytes.clone(),
+        _ => return Err("WAV 混音需要二进制数据".into()),
+    };
+    let slot = exports.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut pending = slot.lock().map_err(|_| "WAV 导出状态不可用")?;
+        pending
+            .as_mut()
+            .filter(|export| export.id == id)
+            .ok_or("WAV 混音导出已结束")?
+            .append(offset, &bytes)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn finish_mix_export(
+    exports: State<'_, MixExports>,
+    id: String,
+    publish: bool,
+) -> Result<(), String> {
+    let export = {
+        let mut slot = exports.0.lock().map_err(|_| "WAV 导出状态不可用")?;
+        if slot.as_ref().is_none_or(|export| export.id != id) {
+            return Err("WAV 混音导出已结束".into());
+        }
+        slot.take().ok_or("WAV 混音导出已结束")?
+    };
+    if publish {
+        return tauri::async_runtime::spawn_blocking(move || export.publish())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

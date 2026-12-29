@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Settings2 } from 'lucide-react';
+import { Settings } from 'lucide-react';
 import type { Language } from '../i18n';
 import { usePreferences, type Theme } from '../preferences';
 
@@ -28,9 +28,9 @@ export default function PreferencesButton() {
         button.current?.focus();
       }
     }}>
-    <button className="icon-button" type="button" ref={button} aria-label={label} title={label}
+    <button className={open ? 'icon-button active' : 'icon-button'} type="button" ref={button} aria-label={label} title={label}
       aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(value => !value)}>
-      <Settings2 size={17}/>
+      <Settings size={17} aria-hidden="true"/>
     </button>
     {open && <div className="popup-menu right preferences-panel" id={id} role="group" aria-label={label}>
       <label>{t('语言')}<select aria-label={t('语言')} value={language} onChange={event => setLanguage(event.target.value as Language)}>

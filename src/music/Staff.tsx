@@ -1,21 +1,28 @@
-import { memo, useEffect, useRef, type RefObject } from 'react';
-import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, StaveNote, Voice } from 'vexflow/bravura';
-import { barTicks, durations, inMeasureRange, NOTE_GRID, noteLabel, pianoHand, slots, trackClef, type MeasureRange, type Score, type Selection, type Track } from './score';
+import { memo, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, StaveNote, StaveTie, Stem, Voice } from 'vexflow/bravura';
+import { barTicks, connectedPitches, drumKit, durations, inMeasureRange, measureVoices, NOTE_GRID, noteLabel, noteVoice, pianoHand, slots,
+  staffVoices, trackClef, type MeasureRange, type Score, type Selection, type Slot, type StaffVoice, type Track } from './score';
 import { notationKey, playheadAnchors, scoreTickPosition, xAtTick } from './staffGeometry';
-import { measureLayoutKey, useStaffInteraction, type StaffPreview, type StaffMeasureLayout } from './useStaffInteraction';
+import type { PlaybackPosition } from './playback';
+import { unionPedal } from './pedal';
+import { measureLayoutKey, useStaffInteraction, type StaffPreview, type StaffMeasureLayout, type StaffVoiceLayout } from './useStaffInteraction';
 import { usePreferences } from '../preferences';
 
 const WIDTH = 776;
 const HEIGHT = 136;
 const STAFF_SPACING = 100;
+const PEDAL_SPACE = 18;
 
 interface Props {
   score: Score;
   tracks: Track[];
   selection: Selection;
   range: MeasureRange | null;
-  soundingTick: number | null;
-  playheadTick: number | null;
+  clock: PlaybackPosition;
+  playing: boolean;
+  loading: boolean;
+  showPlayhead: boolean;
+  zoom: number;
   editable: boolean;
   entryDuration: number | null;
   draggedDuration: number | null;
@@ -54,7 +61,7 @@ function NotePreview({ preview, instrument, height }: { preview: StaffPreview; i
     {Array.from({ length: flagCount }, (_, index) => <path key={index}
       d={`M${stemX} ${stemEnd + index * flagDirection * 6}q0 ${4 * flagDirection} 5 ${7 * flagDirection}t1 ${9 * flagDirection}`}
       fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/>)}
-    {ys.map((y, index) => instrument === 'drums' && preview.pitches[index] >= 42
+    {ys.map((y, index) => instrument === 'drums' && drumKit[preview.pitches[index]].cymbal
       ? <path key={index} d={`M${x - 4} ${y - 3.5}l8 7m0 -7l-8 7`} fill="none" stroke="currentColor" strokeWidth="1.6"/>
       : <ellipse key={index} cx={x} cy={y} rx={duration === 1920 ? 6.5 : 5.5} ry={3.6}
         transform={duration === 1920 ? undefined : `rotate(-21 ${x} ${y})`}
@@ -74,22 +81,46 @@ interface DrawingProps extends Pick<Props, 'score' | 'tracks'> {
 function sameDrawing(a: DrawingProps, b: DrawingProps) {
   if (a.first !== b.first || a.count !== b.count || a.layouts !== b.layouts
     || a.score.key !== b.score.key || a.score.meter !== b.score.meter || a.tracks.length !== b.tracks.length) return false;
+  if (a.score.tempoChanges !== b.score.tempoChanges) {
+    const capacity = barTicks(a.score.meter);
+    const includes = ({ tick }: { tick: number }) => tick >= a.first * capacity && tick < (a.first + a.count) * capacity;
+    const before = a.score.tempoChanges?.filter(includes) ?? [];
+    const after = b.score.tempoChanges?.filter(includes) ?? [];
+    if (before.length !== after.length || before.some((mark, index) =>
+      mark.tick !== after[index].tick || mark.bpm !== after[index].bpm)) return false;
+  }
   return a.tracks.every((track, row) => {
     const next = b.tracks[row];
     if (track === next) return true;
     if (track.id !== next.id || track.instrument !== next.instrument || trackClef(track) !== trackClef(next)
-      || pianoHand(track) !== pianoHand(next)) return false;
-    for (let bar = a.first; bar < a.first + a.count; bar++) {
+      || pianoHand(track) !== pianoHand(next) || track.pedal !== next.pedal) return false;
+    const end = a.first + a.count;
+    for (let bar = a.first; bar < end; bar++) {
       if (track.measures[bar] !== next.measures[bar]) return false;
     }
+    if (track.measures[end] !== next.measures[end]) {
+      const outgoing = track.measures[end]?.filter(note => note.start === 0 && note.tieFromPrevious) ?? [];
+      const updated = next.measures[end]?.filter(note => note.start === 0 && note.tieFromPrevious) ?? [];
+      if (outgoing.length !== updated.length || outgoing.some((note, index) => note !== updated[index])) return false;
+      if (outgoing.length && measureVoices(track.measures[end]).length !== measureVoices(next.measures[end]).length) return false;
+    }
+    if (track.measures[a.first].some(note => note.start === 0 && note.tieFromPrevious)
+      && track.measures[a.first - 1] !== next.measures[a.first - 1]) return false;
     return true;
   });
 }
 
-interface SystemProps extends DrawingProps, Pick<Props, 'range' | 'soundingTick' | 'editable' | 'entryDuration'> {
+function systemPedal(tracks: Track[], first: number, count: number, capacity: number) {
+  return unionPedal(tracks.flatMap(track => track.pedal?.filter(span =>
+    span.start < (first + count) * capacity && span.end > first * capacity) ?? []));
+}
+
+interface SystemProps extends DrawingProps, Pick<Props, 'range' | 'editable' | 'entryDuration'> {
   selection: Selection | null;
   dragSource: Selection | null;
   preview: StaffPreview | null;
+  soundingTick: number | null;
+  forceVisible: boolean;
 }
 
 // The engraving has its own memo boundary. A new track array or a move of the
@@ -98,7 +129,8 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
   const { t } = usePreferences();
   const capacity = barTicks(score.meter);
   const [upperTrack, lowerTrack] = tracks;
-  const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0);
+  const pedals = systemPedal(tracks, first, count, capacity);
+  const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0) + (pedals.length ? PEDAL_SPACE : 0);
   useEffect(() => {
     if (!root.current) return;
     const container = root.current;
@@ -121,6 +153,15 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
     const normalWidth = (area - leading) / count;
     const backgrounds: SVGRectElement[] = [];
     const renderedMeasures = new Map<string, StaffMeasureLayout>();
+    const lastNotes = new Map<string, { bar: number; slot: Slot; symbol: StaveNote }>();
+    const ties: StaveTie[] = [];
+    function queueTie(tie: StaveTie, track: Track, voice: StaffVoice, from: number, to: number) {
+      const polyphonic = measureVoices(track.measures[from]).length > 1 || measureVoices(track.measures[to]).length > 1;
+      // Keep the arc out of the space shared by the two voices.
+      if (voice === 2) tie.setDirection(Stem.UP);
+      else if (polyphonic) tie.setDirection(Stem.DOWN);
+      ties.push(tie);
+    }
     for (let index = 0; index < count; index++) {
       const bar = first + index;
       const width = normalWidth + (index === 0 ? leading : 0);
@@ -135,7 +176,7 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
         return stave;
       });
       Stave.formatBegModifiers(staves);
-      const staffVoices = rows.map((track, row) => {
+      const measures = rows.map((track, row) => {
         const clef = trackClef(track);
         const stave = staves[row];
         const background = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
@@ -150,27 +191,40 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
         background.dataset.trackId = track.id;
         backgrounds.push(background);
         stave.setContext(context).draw();
-        const contents = slots(track.measures[bar], capacity);
-        const symbols = contents.map(slot => {
-          const descriptor = durations.find(value => value.ticks === slot.duration)!;
-          const duration = descriptor.notation + (slot.rest ? 'r' : '');
-          const note = new StaveNote({
-            clef,
-            keys: slot.rest ? [clef === 'bass' ? 'd/3' : 'b/4'] : slot.pitches.map(pitch => notationKey(pitch, score.key, track.instrument)),
-            duration,
-            autoStem: true,
+        const events = track.measures[bar];
+        const numbers = measureVoices(events);
+        const polyphonic = numbers.length > 1 && events.some(event => noteVoice(event) === 1);
+        const visible = numbers.length > 1 && !polyphonic ? [2] as const : numbers;
+        const layers = visible.map(number => {
+          const contents = slots(events, capacity, number);
+          const restKey = clef === 'bass'
+            ? polyphonic ? (number === 1 ? 'f/3' : 'b/2') : 'd/3'
+            : polyphonic ? (number === 1 ? 'd/5' : 'g/4') : 'b/4';
+          const symbols = contents.map(slot => {
+            const descriptor = durations.find(value => value.ticks === slot.duration)!;
+            const duration = descriptor.notation + (slot.rest ? 'r' : '');
+            const note = new StaveNote({
+              clef,
+              keys: slot.rest ? [restKey] : slot.pitches.map(pitch => notationKey(pitch, score.key, track.instrument)),
+              duration,
+              autoStem: !polyphonic,
+              stemDirection: polyphonic ? (number === 1 ? Stem.UP : Stem.DOWN) : undefined,
+            });
+            if (descriptor.notation.includes('d')) Dot.buildAndAttach([note], { all: true });
+            return note;
           });
-          if (descriptor.notation.includes('d')) Dot.buildAndAttach([note], { all: true });
-          return note;
+          const voice = new Voice({ numBeats, beatValue }).setStave(stave).addTickables(symbols);
+          const beams = Beam.generateBeams(symbols, { maintainStemDirections: polyphonic });
+          return { number, contents, symbols, voice, beams };
         });
-        const voice = new Voice({ numBeats, beatValue }).setStave(stave).addTickables(symbols);
-        if (clef !== 'percussion') Accidental.applyAccidentals([voice], score.key);
-        return { track, row, stave, contents, symbols, voice, beams: Beam.generateBeams(symbols) };
+        const voices = layers.map(layer => layer.voice);
+        if (clef !== 'percussion') Accidental.applyAccidentals(voices, score.key);
+        return { track, row, stave, layers, voices, polyphonic };
       });
       // Join each hand's modifiers separately, then format the voices on one timeline.
       const formatter = new Formatter();
-      staffVoices.forEach(({ voice }) => formatter.joinVoices([voice]));
-      formatter.formatToStave(staffVoices.map(({ voice }) => voice), staves[0]);
+      measures.forEach(({ voices }) => formatter.joinVoices(voices));
+      formatter.formatToStave(measures.flatMap(({ voices }) => voices), staves[0]);
       if (staves.length === 2) {
         const connector = new StaveConnector(staves[0], staves[1]);
         if (index === 0) {
@@ -188,56 +242,96 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
       svg.append(measureLabel);
       const geometries: StaffMeasureLayout[] = [];
       const positions = new Map<number, number[]>();
-      for (const { track, row, stave, contents, symbols, voice, beams } of staffVoices) {
-        voice.draw(context, stave);
-        beams.forEach(beam => beam.setContext(context).draw());
+      for (const { track, row, stave, layers, polyphonic } of measures) {
         const geometry: StaffMeasureLayout = {
           trackId: track.id, bar, svg, left: x, right: x + width,
           noteStart: stave.getNoteStartX(), noteEnd: stave.getNoteEndX(),
           topLine: stave.getYForLine(0), bottomLine: stave.getYForLine(4),
-          stepHeight: stave.getSpacingBetweenLines() / 2, anchors: [], playheadAnchors: [], notes: new Map(), rests: new Map(),
+          stepHeight: stave.getSpacingBetweenLines() / 2, anchors: [], playheadAnchors: [], voices: new Map(),
         };
         const hand = pianoHand(track);
-        symbols.forEach((symbol, i) => {
-          const group = symbol.getSVGElement();
-          const slot = contents[i];
-          const headX = (symbol.getNoteHeadBeginX() + symbol.getNoteHeadEndX()) / 2;
-          const xs = positions.get(slot.start) ?? [];
-          xs.push(headX);
-          positions.set(slot.start, xs);
-          if (slot.rest) geometry.rests.set(slot.start, headX);
-          else geometry.notes.set(slot.start, { x: headX, ys: symbol.getYs().slice() });
-          group?.setAttribute('data-track-id', track.id);
-          group?.setAttribute('data-bar', String(bar));
-          group?.setAttribute('data-start', String(slot.start));
-          group?.setAttribute('data-duration', String(slot.duration));
-          group?.setAttribute('data-rest', String(slot.rest));
-          group?.setAttribute('class', (group.getAttribute('class') || '') + ' staff-symbol');
-          group?.setAttribute('role', 'button');
-          group?.setAttribute('tabindex', '0');
-          const description = [hand ? t(hand) : undefined, t('第 {n} 小节', { n: bar + 1 }),
-            noteLabel(track, slot.pitches, t), t(durations.find(value => value.ticks === slot.duration)?.label ?? '时值')];
-          group?.setAttribute('aria-label', description.filter(Boolean).join(t('，')));
-          // Keep the note's click target usable even for a tiny notehead.
-          if (group) {
-            const target = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            target.setAttribute('x', String(headX - 11));
-            target.setAttribute('y', String(27 + row * STAFF_SPACING));
-            target.setAttribute('width', '22');
-            target.setAttribute('height', '94');
-            target.setAttribute('fill', 'transparent');
-            target.setAttribute('stroke', 'none');
-            target.setAttribute('class', 'symbol-hit');
-            group.insertBefore(target, group.firstChild);
-          }
-        });
+        for (const { number, contents, symbols, voice, beams } of layers) {
+          voice.draw(context, stave);
+          beams.forEach(beam => beam.setContext(context).draw());
+          const voiceKey = track.id + ':' + number;
+          const layout: StaffVoiceLayout = { notes: new Map(), rests: new Map() };
+          geometry.voices.set(number, layout);
+          symbols.forEach((symbol, i) => {
+            const group = symbol.getSVGElement();
+            const slot = contents[i];
+            const headX = (symbol.getNoteHeadBeginX() + symbol.getNoteHeadEndX()) / 2;
+            const ys = symbol.getYs();
+            const xs = positions.get(slot.start) ?? [];
+            xs.push(headX);
+            positions.set(slot.start, xs);
+            if (slot.rest) layout.rests.set(slot.start, headX);
+            else {
+              layout.notes.set(slot.start, { x: headX, ys: ys.slice() });
+              if (slot.tieFromPrevious) {
+                const drawn = lastNotes.get(voiceKey);
+                const previousBar = drawn?.bar ?? bar - 1;
+                const previous = drawn?.slot ?? track.measures[previousBar]?.filter(note => noteVoice(note) === number).at(-1);
+                const pitches = connectedPitches(previous, slot, (bar - previousBar) * capacity);
+                if (pitches.length && previous) queueTie(new StaveTie({
+                  firstNote: drawn?.symbol, lastNote: symbol,
+                  firstIndexes: pitches.map(pitch => previous.pitches.indexOf(pitch)),
+                  lastIndexes: pitches.map(pitch => slot.pitches.indexOf(pitch)),
+                }), track, number, previousBar, bar);
+              }
+              lastNotes.set(voiceKey, { bar, slot, symbol });
+            }
+            group?.setAttribute('data-track-id', track.id);
+            group?.setAttribute('data-bar', String(bar));
+            group?.setAttribute('data-start', String(slot.start));
+            group?.setAttribute('data-voice', String(number));
+            group?.setAttribute('data-duration', String(slot.duration));
+            group?.setAttribute('data-rest', String(slot.rest));
+            group?.setAttribute('class', (group.getAttribute('class') || '') + ' staff-symbol');
+            group?.setAttribute('role', 'button');
+            group?.setAttribute('tabindex', '0');
+            const description = [hand ? t(hand) : undefined, t('第 {n} 小节', { n: bar + 1 }),
+              polyphonic || number === 2 ? t('声部 {n}', { n: number }) : undefined,
+              noteLabel(track, slot.pitches, t), t(durations.find(value => value.ticks === slot.duration)?.label ?? '时值'),
+              slot.tieFromPrevious?.length ? t('延音延续') : undefined];
+            group?.setAttribute('aria-label', description.filter(Boolean).join(t('，')));
+            // Compact hit targets keep simultaneous notes independently selectable.
+            if (group) {
+              const top = polyphonic ? ys.map(y => y - 7) : [27 + row * STAFF_SPACING];
+              for (const y of top) {
+                const target = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                target.setAttribute('x', String(headX - 10));
+                target.setAttribute('y', String(y));
+                target.setAttribute('width', '20');
+                target.setAttribute('height', polyphonic ? '14' : '94');
+                target.setAttribute('fill', 'transparent');
+                target.setAttribute('stroke', 'none');
+                target.setAttribute('class', 'symbol-hit');
+                group.insertBefore(target, group.firstChild);
+              }
+            }
+          });
+        }
         geometries.push(geometry);
       }
       const anchors = Array.from(positions, ([tick, xs]) => ({ tick, x: xs.reduce((sum, value) => sum + value, 0) / xs.length }))
         .sort((a, b) => a.tick - b.tick);
       anchors.push({ tick: capacity, x: Math.max(staves[0].getNoteEndX(), anchors[anchors.length - 1].x + 1) });
-      const cursorAnchors = playheadAnchors(anchors, geometries,
+      const cursorAnchors = playheadAnchors(anchors, geometries.flatMap(geometry => [...geometry.voices.values()]),
         staves[0].getNoteStartX(), staves[0].getNoteEndX());
+      let nextTempoX = x + 38;
+      for (const mark of score.tempoChanges ?? []) {
+        if (mark.tick < bar * capacity || mark.tick >= (bar + 1) * capacity) continue;
+        const markX = Math.max(nextTempoX, Math.min(x + width - 45, xAtTick(cursorAnchors, mark.tick % capacity)));
+        if (markX > x + width - 38) continue;
+        const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        label.textContent = '♩ = ' + mark.bpm;
+        label.setAttribute('x', String(markX));
+        label.setAttribute('y', '18');
+        label.setAttribute('class', 'staff-tempo');
+        label.setAttribute('data-tempo-bpm', String(mark.bpm));
+        svg.append(label);
+        nextTempoX = markX + 48;
+      }
       for (const geometry of geometries) {
         geometry.anchors = anchors;
         geometry.playheadAnchors = cursorAnchors;
@@ -247,24 +341,91 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
       }
       x += width;
     }
+    const nextBar = first + count;
+    for (const track of rows) {
+      for (const number of staffVoices) {
+        const previous = lastNotes.get(track.id + ':' + number);
+        if (!previous) continue;
+        const following = track.measures[nextBar]?.find(note => noteVoice(note) === number);
+        const pitches = connectedPitches(previous.slot, following, (nextBar - previous.bar) * capacity);
+        if (pitches.length) queueTie(new StaveTie({ firstNote: previous.symbol,
+          firstIndexes: pitches.map(pitch => previous.slot.pitches.indexOf(pitch)) }), track, number, previous.bar, nextBar);
+      }
+    }
+    for (const tie of ties) {
+      const group = context.openGroup();
+      group.classList.add('rhythm-tie');
+      group.setAttribute('aria-hidden', 'true');
+      group.setAttribute('pointer-events', 'none');
+      tie.setContext(context).draw();
+      context.closeGroup();
+    }
+    const systemStart = first * capacity;
+    const systemEnd = (first + count) * capacity;
+    const pedalTrack = lowerTrack ?? upperTrack;
+    const ns = 'http://www.w3.org/2000/svg';
+    const pedalY = height - 9;
+    for (const span of pedals) {
+      const start = Math.max(span.start, systemStart);
+      const end = Math.min(span.end, systemEnd);
+      const lastBar = Math.ceil(end / capacity) - 1;
+      const leading = renderedMeasures.get(measureLayoutKey(pedalTrack.id, Math.floor(start / capacity)))!;
+      const trailing = renderedMeasures.get(measureLayoutKey(pedalTrack.id, lastBar))!;
+      const x1 = xAtTick(leading.playheadAnchors, start % capacity);
+      const x2 = xAtTick(trailing.playheadAnchors, end - lastBar * capacity);
+      const group = document.createElementNS(ns, 'g');
+      group.setAttribute('class', 'staff-pedal');
+      group.setAttribute('role', 'img');
+      group.setAttribute('aria-label', t('延音踏板'));
+      group.dataset.pedalStart = String(span.start);
+      let baselineStart = x1;
+      if (span.start >= systemStart) {
+        const label = document.createElementNS(ns, 'text');
+        label.textContent = 'Ped.';
+        label.setAttribute('x', String(x1));
+        label.setAttribute('y', String(pedalY + 1));
+        group.append(label);
+        baselineStart += 24;
+      }
+      if (span.end <= systemEnd || x2 > baselineStart) {
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', `M ${Math.min(x2, baselineStart)} ${pedalY} H ${x2}${span.end <= systemEnd ? ' v -5' : ''}`);
+        group.append(path);
+      }
+      svg.append(group);
+    }
     for (const background of backgrounds.reverse()) svg.insertBefore(background, svg.firstChild);
     return () => {
       for (const [bar, geometry] of renderedMeasures) {
         if (layouts.get(bar) === geometry) layouts.delete(bar);
       }
     };
-  }, [score.key, score.meter, upperTrack, lowerTrack, height, first, count, capacity, layouts, root, t]);
+  }, [score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, height, first, count, capacity, layouts, root, t]);
 
   return <div className="staff-render" ref={root}/>;
 }, sameDrawing);
 
-const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, editable, entryDuration, preview, dragSource, ...drawing }: SystemProps) {
+const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, editable, entryDuration, preview, dragSource, forceVisible, ...drawing }: SystemProps) {
   const { t } = usePreferences();
   const root = useRef<HTMLDivElement>(null);
+  const shell = useRef<HTMLDivElement>(null);
+  const [visited, setVisited] = useState(false);
+  const shown = visited || forceVisible || !!selection;
   const { score, tracks, first, count } = drawing;
   const [upperTrack, lowerTrack] = tracks;
-  const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0);
   const capacity = barTicks(score.meter);
+  const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0) + (systemPedal(tracks, first, count, capacity).length ? PEDAL_SPACE : 0);
+
+  useEffect(() => {
+    if (visited || !shell.current) return;
+    if (shown || typeof IntersectionObserver === 'undefined') { setVisited(true); return; }
+    const viewport = shell.current.closest('.score-scroll');
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setVisited(true);
+    }, { root: viewport, rootMargin: '240px 0px' });
+    observer.observe(shell.current);
+    return () => observer.disconnect();
+  }, [shown, visited]);
 
   useEffect(() => {
     const container = root.current;
@@ -272,12 +433,14 @@ const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, 
     for (const element of container.querySelectorAll<SVGElement>('[data-bar]')) {
       const bar = Number(element.dataset.bar);
       const start = Number(element.dataset.start);
+      const voice = Number(element.dataset.voice);
       const selected = selection?.trackId === element.dataset.trackId && selection?.bar === bar;
       const inRange = !!range && inMeasureRange(range, element.dataset.trackId ?? '', bar);
       element.classList.toggle('bar-selected', (range ? inRange : selected) && element.classList.contains('bar-area'));
-      element.classList.toggle('symbol-selected', range ? inRange && element.classList.contains('staff-symbol') : selected && selection?.start === start);
+      element.classList.toggle('symbol-selected', range ? inRange && element.classList.contains('staff-symbol')
+        : selected && !!selection && selection.start === start && noteVoice(selection) === voice);
       element.classList.toggle('symbol-drag-origin', !!dragSource && dragSource.trackId === element.dataset.trackId
-        && dragSource.bar === bar && dragSource.start === start);
+        && dragSource.bar === bar && dragSource.start === start && noteVoice(dragSource) === voice);
       if (element.classList.contains('staff-symbol')) {
         if (editable && entryDuration !== null) element.setAttribute('aria-description', t('点击谱面写入当前时值的音符'));
         else if (editable && element.dataset.rest === 'false') element.setAttribute('aria-description', t('R 转为休止符，上下拖动调整音高，左右拖动调整拍位，Shift 点击扩展选区'));
@@ -285,7 +448,7 @@ const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, 
         else element.removeAttribute('aria-description');
       }
     }
-  }, [selection, range, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration, t]);
+  }, [shown, selection, range, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration, t]);
 
   useEffect(() => {
     const container = root.current;
@@ -299,14 +462,15 @@ const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, 
       element.classList.toggle('bar-playing', playing && element.classList.contains('bar-area'));
       element.classList.toggle('symbol-playing', notePlaying);
     }
-  }, [soundingTick, score.key, score.meter, upperTrack, lowerTrack, capacity, first, count, t]);
+  }, [shown, soundingTick, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count, t]);
 
-  return <div className="staff-system">
-    <StaffDrawing {...drawing} root={root}/>
+  return <div className="staff-system" style={{ aspectRatio: WIDTH + ' / ' + height }} ref={shell}>
+    {shown && <StaffDrawing {...drawing} root={root}/>}
     {preview && <NotePreview preview={preview} instrument={upperTrack.instrument} height={height}/>}
   </div>;
 }, (a, b) => sameDrawing(a, b) && a.selection === b.selection && a.range === b.range && a.dragSource === b.dragSource
-  && a.soundingTick === b.soundingTick && a.preview === b.preview && a.editable === b.editable && a.entryDuration === b.entryDuration);
+  && a.soundingTick === b.soundingTick && a.preview === b.preview && a.editable === b.editable && a.entryDuration === b.entryDuration
+  && a.forceVisible === b.forceVisible);
 
 interface Playhead { group: SVGGElement; line: SVGLineElement }
 
@@ -325,7 +489,8 @@ function createPlayhead(): Playhead {
   return { group, line };
 }
 
-function followPlayhead(svg: SVGSVGElement, x: number, followSystem: boolean) {
+function followPlayhead(svg: SVGSVGElement, x: number, followSystem: boolean, followHorizontal: boolean) {
+  if (!followSystem && !followHorizontal) return;
   const scroll = svg.closest<HTMLElement>('.score-scroll');
   if (!scroll) return;
   const overflow = scroll.scrollWidth - scroll.clientWidth;
@@ -360,36 +525,43 @@ export default function Staff(props: Props) {
   const wasPlaying = useRef(false);
   const { root, preview, ...pointerHandlers } = useStaffInteraction({ ...props, layouts: layouts.current });
   const capacity = barTicks(props.score.meter);
-  const playing = props.soundingTick !== null;
-  const highlightTick = props.soundingTick === null ? null : Math.floor(props.soundingTick / NOTE_GRID) * NOTE_GRID;
+  const { clock, playing, loading, showPlayhead, zoom, tracks, barsPerSystem } = props;
+  const highlightTick = useSyncExternalStore(clock.subscribe, () =>
+    playing ? Math.floor((clock.position() + 1e-7) / NOTE_GRID) * NOTE_GRID : null);
   const playingBar = highlightTick === null ? -1 : Math.floor(highlightTick / capacity);
+  const cursorSystem = useSyncExternalStore(clock.subscribe, () => {
+    const tick = clock.position();
+    if (!showPlayhead || (!playing && !loading && tick === 0)) return -1;
+    return Math.floor(scoreTickPosition(tick, capacity, tracks[0].measures.length).bar / barsPerSystem);
+  });
 
   useEffect(() => {
-    if (props.playheadTick === null) {
-      playhead.current?.group.remove();
-      wasPlaying.current = false;
-      return;
+    function updateCursor() {
+      const position = clock.position();
+      if (!showPlayhead || (!playing && !loading && position === 0)) {
+        playhead.current?.group.remove();
+        wasPlaying.current = false;
+        return;
+      }
+      const { bar, tick } = scoreTickPosition(position, capacity, tracks[0].measures.length);
+      const upper = layouts.current.get(measureLayoutKey(tracks[0].id, bar));
+      if (!upper) return;
+      const lower = tracks[1] && layouts.current.get(measureLayoutKey(tracks[1].id, bar));
+      const x = xAtTick(upper.playheadAnchors, tick);
+      const top = Math.max(14, upper.topLine - 12);
+      const bottom = Math.min(upper.svg.viewBox.baseVal.height - 4, (lower?.bottomLine ?? upper.bottomLine) + 12);
+      const cursor = playhead.current ??= createPlayhead();
+      const nextSystem = cursor.group.parentNode !== upper.svg;
+      followPlayhead(upper.svg, x, nextSystem || (playing && !wasPlaying.current), zoom > 100);
+      if (nextSystem) upper.svg.append(cursor.group);
+      cursor.group.setAttribute('transform', `translate(${x} ${top})`);
+      cursor.group.classList.toggle('paused', !playing);
+      cursor.line.setAttribute('y2', String(bottom - top));
+      wasPlaying.current = playing;
     }
-    const { bar, tick } = scoreTickPosition(props.playheadTick, capacity, props.tracks[0].measures.length);
-    const upper = layouts.current.get(measureLayoutKey(props.tracks[0].id, bar));
-    if (!upper) {
-      playhead.current?.group.remove();
-      wasPlaying.current = false;
-      return;
-    }
-    const lower = props.tracks[1] && layouts.current.get(measureLayoutKey(props.tracks[1].id, bar));
-    const x = xAtTick(upper.playheadAnchors, tick);
-    const top = Math.max(14, upper.topLine - 12);
-    const bottom = Math.min(upper.svg.viewBox.baseVal.height - 4, (lower?.bottomLine ?? upper.bottomLine) + 12);
-    const cursor = playhead.current ??= createPlayhead();
-    const nextSystem = cursor.group.parentNode !== upper.svg;
-    if (nextSystem) upper.svg.append(cursor.group);
-    cursor.group.setAttribute('transform', `translate(${x} ${top})`);
-    cursor.group.classList.toggle('paused', !playing);
-    cursor.line.setAttribute('y2', String(bottom - top));
-    followPlayhead(upper.svg, x, nextSystem || (playing && !wasPlaying.current));
-    wasPlaying.current = playing;
-  }, [props.playheadTick, playing, props.tracks, props.score.key, props.score.meter, props.barsPerSystem, capacity, t]);
+    updateCursor();
+    return clock.subscribe(updateCursor);
+  }, [clock, cursorSystem, playing, loading, showPlayhead, tracks, props.score.key, props.score.meter, props.score.tempoChanges, barsPerSystem, capacity, zoom, t]);
 
   useEffect(() => () => { playhead.current?.group.remove(); }, []);
 
@@ -405,7 +577,7 @@ export default function Staff(props: Props) {
       const range = props.range && props.range.startBar < end && props.range.endBar >= first ? props.range : null;
       return <StaffSystem key={first} score={props.score} tracks={props.tracks} selection={within(props.selection.bar) ? props.selection : null}
         range={range} editable={props.editable} entryDuration={props.entryDuration}
-        soundingTick={within(playingBar) ? highlightTick : null} layouts={layouts.current}
+        soundingTick={within(playingBar) ? highlightTick : null} layouts={layouts.current} forceVisible={index === cursorSystem}
         dragSource={preview?.source && within(preview.source.bar) ? preview.source : null}
         preview={preview && within(preview.destination.bar) ? preview : null} first={first} count={count}/>;
     })}

@@ -1,23 +1,28 @@
 import {
-  barTicks, durations, id, MAX_BARS, MAX_TRACKS, meters, newPianoTracks, newTrack, NOTE_GRID, pitchAllowed, PPQ, validateScore,
-  type Instrument, type KeySignature, type Meter, type Score, type Track,
+  barTicks, compareNotes, durations, id, instrumentForMidi, instrumentSettings, isKeyboardInstrument, mappedDrumPitch, MAX_BARS, MAX_TRACKS, meters, newPianoTracks, newTrack, NOTE_GRID, pitchAllowed, PPQ,
+  signatureForFifths, staffVoices, validBpm, validateScore, withNoteVelocities, type Instrument, type Meter, type NoteEvent, type Score, type StaffVoice, type Track, type TrackMix,
 } from './score';
 import { translator, type Translate } from '../i18n';
+import { pedalFromChanges, type PedalChange } from './pedal';
 
 export const MAX_MIDI_BYTES = 8 * 1024 * 1024;
 export function isMidiFile(name: string) { return /\.midi?$/i.test(name); }
 
-interface MidiNote { start: number; end: number; channel: number; pitch: number; program: number }
+interface MidiNote { start: number; end: number; channel: number; pitch: number; program: number; velocity: number }
 interface MidiMeta { tick: number; type: number; data: Uint8Array }
-interface MidiTrack { name: string; notes: MidiNote[]; end: number; programs: Map<number, number>; meta: MidiMeta[] }
+interface MidiTrack {
+  name: string; notes: MidiNote[]; end: number; programs: Map<number, number>;
+  mixes: Map<number, TrackMix>; meta: MidiMeta[];
+  pedals: Map<number, PedalChange[]>;
+}
 type Warnings = Set<string>;
 
 const decoder = new TextDecoder();
 const originalLabels = translator('zh-CN');
-const measureLimit = 'MIDI 乐谱超过 64 小节，请分段导入';
+const measureLimit = 'MIDI 乐谱超过小节上限，请分段导入';
 const trackLimit = 'MIDI 乐谱超过 12 个谱表，请分组导入';
 const noteLimit = 'MIDI 文件包含过多音符，请分段导入';
-const maxNotes = MAX_BARS * MAX_TRACKS * (barTicks('4/4') / NOTE_GRID) * 6;
+const maxNotes = MAX_BARS * MAX_TRACKS * (barTicks('4/4') / NOTE_GRID) * 6 * staffVoices.length;
 const shortened = '同一谱表内重叠或不等长的音符已缩短';
 
 function invalidMidi(): never { throw new Error('MIDI 文件格式无效或不完整'); }
@@ -58,8 +63,9 @@ class MidiReader {
 
 function readTrack(data: Uint8Array, warnings: Warnings): MidiTrack {
   const reader = new MidiReader(data);
-  const track: MidiTrack = { name: '', notes: [], end: 0, programs: new Map(), meta: [] };
+  const track: MidiTrack = { name: '', notes: [], end: 0, programs: new Map(), mixes: new Map(), meta: [], pedals: new Map() };
   const pending = new Map<number, Omit<MidiNote, 'end'>>();
+  const heard = new Set<number>();
   let tick = 0;
   let runningStatus = 0;
   let hasEnd = false;
@@ -98,9 +104,20 @@ function readTrack(data: Uint8Array, warnings: Warnings): MidiTrack {
     const secondary = command === 0xc || command === 0xd ? 0 : reader.byte();
     if (value >= 0x80 || secondary >= 0x80) invalidMidi();
     if (command === 0xc) track.programs.set(channel, value);
-    if ((command === 0xb && value === 64 && secondary >= 64) || command === 0xe && (value !== 0 || secondary !== 64)) {
-      warnings.add('延音踏板和弯音未写入谱面');
+    if (command === 0xb && (value === 7 || value === 10)) {
+      const mix = track.mixes.get(channel) ?? {};
+      const key = value === 7 ? 'volume' : 'pan';
+      const setting = value === 7 ? Math.min(secondary, 100)
+        : Math.round((secondary - 64) * 100 / (secondary < 64 ? 64 : 63));
+      if (!heard.has(channel)) track.mixes.set(channel, { ...mix, [key]: setting });
+      else if (setting !== (mix[key] ?? (key === 'volume' ? 100 : 0))) warnings.add('MIDI 仅保留起始音量和声像');
     }
+    if (command === 0xb && value === 64) {
+      const changes = track.pedals.get(channel) ?? [];
+      changes.push({ tick, down: secondary >= 64 });
+      track.pedals.set(channel, changes);
+    }
+    if (command === 0xe && (value !== 0 || secondary !== 64)) warnings.add('弯音未写入谱面');
     if (command !== 0x8 && command !== 0x9) continue;
     const key = channel * 128 + value;
     const open = pending.get(key);
@@ -109,8 +126,9 @@ function readTrack(data: Uint8Array, warnings: Warnings): MidiTrack {
       pending.delete(key);
     }
     if (command === 0x9 && secondary > 0) {
+      heard.add(channel);
       if (open) warnings.add(shortened);
-      pending.set(key, { start: tick, channel, pitch: value, program: track.programs.get(channel) ?? 0 });
+      pending.set(key, { start: tick, channel, pitch: value, program: track.programs.get(channel) ?? 0, velocity: secondary });
     }
   }
   if (!hasEnd) invalidMidi();
@@ -126,49 +144,46 @@ function fixedSetting<T>(meta: MidiMeta[], type: number, fallback: T, read: (dat
   return setting;
 }
 
-const midiKeys: Record<number, KeySignature> = {
-  0: 'C', 1: 'G', 2: 'D', 3: 'A', 255: 'F', 254: 'Bb', 253: 'Eb', 256: 'Am', 510: 'Gm',
-};
-const alternateDrums: Record<number, number> = { 35: 36, 40: 38, 44: 42 };
-
-function midiInstrument(channel: number, program: number): Instrument {
-  if (channel === 9) return 'drums';
-  return program >= 24 && program <= 31 ? 'guitar' : 'piano';
-}
-
-interface Lane { channel: number; program: number; notes: MidiNote[] }
+interface Lane { channel: number; program: number; notes: MidiNote[]; mix?: TrackMix; pedal?: PedalChange[] }
 function trackLanes(track: MidiTrack) {
   const lanes = new Map<string, Lane>();
   for (const note of track.notes) {
-    const key = note.channel + ':' + midiInstrument(note.channel, note.program);
+    const key = note.channel + ':' + instrumentForMidi(note.channel, note.program);
     let lane = lanes.get(key);
     if (!lane) {
-      lane = { channel: note.channel, program: note.program, notes: [] };
+      lane = { channel: note.channel, program: note.program, notes: [], mix: track.mixes.get(note.channel), pedal: track.pedals.get(note.channel) };
       lanes.set(key, lane);
     }
     lane.notes.push(note);
   }
   if (!lanes.size && track.name) {
-    for (const [channel, program] of track.programs) lanes.set(String(channel), { channel, program, notes: [] });
+    for (const channel of new Set([...track.programs.keys(), ...track.mixes.keys()])) {
+      lanes.set(String(channel), { channel, program: track.programs.get(channel) ?? 0, notes: [],
+        mix: track.mixes.get(channel), pedal: track.pedals.get(channel) });
+    }
   }
   return [...lanes.values()].sort((a, b) => a.channel - b.channel);
 }
 
-interface GridNote { start: number; end: number; pitch: number }
-function gridNotes(lane: Lane, instrument: Instrument, ticksPerBeat: number, warnings: Warnings): GridNote[] {
+export interface MidiPerformanceNote { start: number; end: number; pitch: number; velocity: number }
+type GridNote = MidiPerformanceNote;
+
+export function midiGridNotes(notes: readonly MidiPerformanceNote[], instrument: Instrument, ticksPerBeat: number,
+  warnings: Warnings, limit = Infinity): GridNote[] {
   const ratio = PPQ / ticksPerBeat;
   const result: GridNote[] = [];
-  for (const note of lane.notes) {
-    const pitch = instrument === 'drums' ? alternateDrums[note.pitch] ?? note.pitch : note.pitch;
+  for (const note of notes) {
+    const pitch = instrument === 'drums' ? mappedDrumPitch(note.pitch) ?? note.pitch : note.pitch;
     const supported = pitchAllowed(instrument, pitch);
     if (!supported || pitch !== note.pitch) warnings.add('超出音域或未支持的鼓音已跳过或映射到近似音色');
     if (!supported) continue;
-    const start = Math.round(note.start * ratio / NOTE_GRID) * NOTE_GRID;
-    const end = Math.max(start + NOTE_GRID, Math.round(note.end * ratio / NOTE_GRID) * NOTE_GRID);
+    if (note.start * ratio >= limit) continue;
+    const start = Math.min(limit - NOTE_GRID, Math.round(note.start * ratio / NOTE_GRID) * NOTE_GRID);
+    const end = Math.min(limit, Math.max(start + NOTE_GRID, Math.round(note.end * ratio / NOTE_GRID) * NOTE_GRID));
     if (Math.abs(start - note.start * ratio) > .001 || Math.abs(end - note.end * ratio) > .001) {
       warnings.add('音符已对齐到最近的十六分音符网格');
     }
-    result.push({ start, end, pitch });
+    result.push({ start, end, pitch, velocity: note.velocity });
   }
   return result.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
 }
@@ -183,33 +198,105 @@ function crossesHands(notes: GridNote[]) {
   return false;
 }
 
-function writeLane(track: Track, notes: GridNote[], capacity: number, warnings: Warnings) {
+interface MidiChord { start: number; end: number; pitches: number[]; velocities: number[] }
+interface VoicedChord extends MidiChord { voice: StaffVoice }
+
+function groupChords(notes: GridNote[]): MidiChord[] {
+  const chords: MidiChord[] = [];
   for (let index = 0; index < notes.length;) {
-    const head = notes[index++];
-    const pitches = new Set([head.pitch]);
-    let end = head.end;
-    while (notes[index]?.start === head.start) {
+    const start = notes[index].start;
+    const releases = new Map<number, Map<number, number>>();
+    while (notes[index]?.start === start) {
       const note = notes[index++];
-      pitches.add(note.pitch);
-      if (note.end !== end) warnings.add(shortened);
-      end = Math.min(end, note.end);
+      const pitches = releases.get(note.end) ?? new Map<number, number>();
+      if (!pitches.has(note.pitch)) pitches.set(note.pitch, note.velocity);
+      releases.set(note.end, pitches);
     }
-    if (pitches.size > 6) throw new Error('MIDI 和弦超过单谱表支持的 6 个音高');
-    if (notes[index] && notes[index].start < end) {
-      end = notes[index].start;
-      warnings.add(shortened);
+    for (const [end, releasePitches] of releases) {
+      const pitches = [...releasePitches.keys()];
+      for (let offset = 0; offset < pitches.length; offset += 6) {
+        const group = pitches.slice(offset, offset + 6);
+        chords.push({ start, end, pitches: group, velocities: group.map(pitch => releasePitches.get(pitch)!) });
+      }
     }
-    for (let position = head.start; position < end;) {
+  }
+  return chords;
+}
+
+function assignVoices(chords: MidiChord[]): VoicedChord[] | null {
+  const assigned: VoicedChord[] = [];
+  const active: (MidiChord | undefined)[] = [undefined, undefined];
+  let swap: boolean | undefined;
+  const meanPitch = (chord: MidiChord) => chord.pitches.reduce((sum, pitch) => sum + pitch, 0) / chord.pitches.length;
+  for (const chord of chords) {
+    const free = active.map(note => !note || note.end <= chord.start);
+    const lane = free.indexOf(true);
+    if (lane === -1) return null;
+    active[lane] = chord;
+    if (swap === undefined && !free[1 - lane]) swap = meanPitch(active[0]!) < meanPitch(active[1]!);
+    assigned.push({ ...chord, voice: staffVoices[lane] });
+  }
+  if (swap) assigned.forEach(chord => { chord.voice = chord.voice === 1 ? 2 : 1; });
+  return assigned;
+}
+
+function simplifyOverlaps(chords: MidiChord[]): VoicedChord[] {
+  const simplified: VoicedChord[] = [];
+  for (let index = 0; index < chords.length;) {
+    const first = chords[index++];
+    const pitches = new Map(first.pitches.map((pitch, index) => [pitch, first.velocities[index]] as const));
+    let end = first.end;
+    while (chords[index]?.start === first.start) {
+      const current = chords[index++];
+      current.pitches.forEach((pitch, offset) => {
+        if (!pitches.has(pitch)) pitches.set(pitch, current.velocities[offset]);
+      });
+      end = Math.min(end, current.end);
+    }
+    if (pitches.size > 6) throw new Error('MIDI 和弦超过单声部支持的 6 个音高');
+    simplified.push({ start: first.start, end: Math.min(end, chords[index]?.start ?? end),
+      pitches: [...pitches.keys()], velocities: [...pitches.values()], voice: 1 });
+  }
+  return simplified;
+}
+
+function separateVoices(notes: GridNote[], warnings: Warnings): VoicedChord[] {
+  const chords = groupChords(notes);
+  const result: VoicedChord[] = [];
+  for (let index = 0; index < chords.length;) {
+    const first = index;
+    let end = chords[index++].end;
+    // Overlapping notes share an assignment until both voices are free.
+    while (chords[index]?.start < end) end = Math.max(end, chords[index++].end);
+    if (index - first === 1) {
+      result.push({ ...chords[first], voice: 1 });
+      continue;
+    }
+    const passage = chords.slice(first, index);
+    const assigned = assignVoices(passage);
+    if (!assigned) warnings.add('部分同时发声的 MIDI 音符超过两个声部，已简化时值');
+    result.push(...(assigned ?? simplifyOverlaps(passage)));
+  }
+  return result;
+}
+
+export function writeMidiLane(track: Track, notes: GridNote[], capacity: number, warnings: Warnings) {
+  for (const chord of separateVoices(notes, warnings)) {
+    for (let position = chord.start; position < chord.end;) {
       const bar = Math.floor(position / capacity);
       const start = position % capacity;
       if (!track.measures[bar]) throw new Error(measureLimit);
-      const available = Math.min(end - position, capacity - start);
+      const available = Math.min(chord.end - position, capacity - start);
       const duration = durations.find(item => item.ticks <= available)!.ticks;
-      track.measures[bar].push({ start, duration, pitches: [...pitches] });
+      const note: NoteEvent = { start, duration, pitches: chord.pitches };
+      if (chord.voice === 2) note.voice = 2;
+      if (position !== chord.start && track.instrument !== 'drums') note.tieFromPrevious = chord.pitches;
+      track.measures[bar].push(withNoteVelocities(note, chord.velocities));
       position += duration;
-      if (position < end) warnings.add('较长音符已拆成当前谱面支持的时值');
+      if (position < chord.end && track.instrument === 'drums') warnings.add('较长音符已拆成当前谱面支持的时值');
     }
   }
+  track.measures.forEach(measure => measure.sort(compareNotes));
 }
 
 function namedHand(name: string) {
@@ -219,7 +306,7 @@ function namedHand(name: string) {
     clef: /左手|left hand|lh/i.test(match[0]) ? 'bass' as const : 'treble' as const };
 }
 
-/** Imports beat-based SMF 0/1 into the editable, single-voice-per-staff score. */
+/** Imports beat-based SMF 0/1 into the editable score, with up to two voices per staff. */
 export function importMidi(bytes: Uint8Array, name: string, t: Translate = originalLabels): { score: Score; warnings: string[] } {
   if (bytes.length > MAX_MIDI_BYTES) throw new Error('MIDI 文件过大');
   const reader = new MidiReader(bytes);
@@ -246,14 +333,19 @@ export function importMidi(bytes: Uint8Array, name: string, t: Translate = origi
   if (parsed.length !== trackCount) invalidMidi();
 
   const meta = parsed.flatMap(track => track.meta);
-  const tempo = fixedSetting(meta, 0x51, 500_000, data => {
+  const tempos = new Map<number, number>();
+  for (const { tick, data } of meta.filter(event => event.type === 0x51)) {
     if (data.length !== 3) invalidMidi();
-    return data[0] * 65536 + data[1] * 256 + data[2];
-  }, '当前版本支持全曲固定速度');
-  const preciseBpm = 60_000_000 / tempo;
-  const bpm = Math.round(preciseBpm);
-  if (bpm < 30 || bpm > 300) throw new Error('速度应介于 30–300 BPM');
-  if (Math.abs(bpm - preciseBpm) > .01) warnings.add('速度已取整到最接近的 BPM');
+    const preciseBpm = 60_000_000 / (data[0] * 65536 + data[1] * 256 + data[2]);
+    const bpm = Math.round(preciseBpm);
+    if (!validBpm(bpm)) throw new Error('速度应介于 30–300 BPM');
+    if (Math.abs(bpm - preciseBpm) > .01) warnings.add('速度已取整到最接近的 BPM');
+    const position = Math.round(tick * PPQ / ticksPerBeat);
+    const previous = tempos.get(position);
+    if (previous !== undefined && previous !== bpm) warnings.add('同一拍位有多个速度标记，采用最后一个');
+    tempos.set(position, bpm);
+  }
+  const bpm = tempos.get(0) ?? 120;
   const signature = fixedSetting(meta, 0x58, '4/4', data => {
     if (data.length !== 4) invalidMidi();
     return data[0] + '/' + 2 ** data[1];
@@ -263,7 +355,8 @@ export function importMidi(bytes: Uint8Array, name: string, t: Translate = origi
     if (data.length !== 2 || (data[0] > 7 && data[0] < 249) || data[1] > 1) invalidMidi();
     return data[0] + data[1] * 256;
   }, '当前版本支持全曲固定调号');
-  if (!midiKeys[keyCode]) warnings.add('未支持的调号已用 C 大调记谱，音高保持原样');
+  const fifths = keyCode & 255;
+  const key = signatureForFifths(fifths > 127 ? fifths - 256 : fifths, keyCode >= 256);
   const capacity = barTicks(signature);
   const tracks: Track[] = [];
   let end = parsed.reduce((max, track) => Math.max(max, track.end), 0) * PPQ / ticksPerBeat;
@@ -274,37 +367,48 @@ export function importMidi(bytes: Uint8Array, name: string, t: Translate = origi
   });
   if (entries.length > MAX_TRACKS) throw new Error(trackLimit);
   const parts = entries.map(({ lane, name }) => {
-    let instrument = midiInstrument(lane.channel, lane.program);
-    if (instrument === 'guitar' && lane.notes.some(note => !pitchAllowed('guitar', note.pitch))) instrument = 'piano';
-    if (lane.channel !== 9 && lane.notes.some(note => note.program !== 0 && (note.program !== 24 || instrument !== 'guitar'))) {
+    let instrument = instrumentForMidi(lane.channel, lane.program);
+    if (instrument !== 'piano' && instrument !== 'drums' && lane.notes.some(note => !pitchAllowed(instrument, note.pitch))) {
+      instrument = 'piano';
+    }
+    if (lane.channel !== 9 && lane.notes.some(note => note.program !== instrumentSettings[instrument].midiProgram)) {
       warnings.add('未支持的乐器音色已映射到钢琴或尼龙弦吉他');
     }
-    const notes = gridNotes(lane, instrument, ticksPerBeat, warnings);
+    const notes = midiGridNotes(lane.notes, instrument, ticksPerBeat, warnings);
     for (const note of notes) end = Math.max(end, note.end);
-    return { name, instrument, notes };
+    return { name, instrument, notes, mix: lane.mix, pedal: lane.pedal };
   });
   const count = Math.max(1, Math.ceil(end / capacity - 1e-9));
   if (count > MAX_BARS) throw new Error(measureLimit);
   if (noteCount && !parts.some(part => part.notes.length)) throw new Error('MIDI 文件中没有可导入的音高');
   const hands = new Map<string, Track[]>();
-  for (const { name, instrument, notes } of parts) {
-    const hand = instrument === 'piano' ? namedHand(name) : undefined;
-    if (instrument === 'piano' && !hand && crossesHands(notes)) {
-      const pair = newPianoTracks(count, t);
+  for (const { name, instrument, notes, mix, pedal } of parts) {
+    const keyboard = isKeyboardInstrument(instrument);
+    const pedalSpans = keyboard && pedal
+      ? pedalFromChanges(pedal.map(change => ({ ...change, tick: Math.round(change.tick * PPQ / ticksPerBeat) })), count * capacity)
+      : [];
+    const hand = keyboard ? namedHand(name) : undefined;
+    if (keyboard && !hand && crossesHands(notes)) {
+      const pair = newPianoTracks(count, t, instrument);
       for (const [index, track] of pair.entries()) {
+        Object.assign(track, mix);
+        if (pedalSpans.length) track.pedal = pedalSpans;
         if (name) track.name = shortName(t(index ? '{name}左手' : '{name}右手', { name: shortName(name, 65) }), 80);
-        writeLane(track, notes.filter(note => (index === 1) === (note.pitch < 60)), capacity, warnings);
+        writeMidiLane(track, notes.filter(note => (index === 1) === (note.pitch < 60)), capacity, warnings);
       }
       tracks.push(...pair);
     } else {
       const track = newTrack(instrument, count, name || t('音轨 {n}', { n: tracks.length + 1 }));
+      Object.assign(track, mix);
+      if (pedalSpans.length) track.pedal = pedalSpans;
       if (hand) {
         track.clef = hand.clef;
-        const group = hands.get(hand.group) ?? [];
+        const groupId = `${instrument}:${hand.group}`;
+        const group = hands.get(groupId) ?? [];
         group.push(track);
-        hands.set(hand.group, group);
-      } else if (instrument === 'piano' && notes.length && notes.every(note => note.pitch < 60)) track.clef = 'bass';
-      writeLane(track, notes, capacity, warnings);
+        hands.set(groupId, group);
+      } else if (keyboard && notes.length && notes.every(note => note.pitch < 60)) track.clef = 'bass';
+      writeMidiLane(track, notes, capacity, warnings);
       tracks.push(track);
     }
     if (tracks.length > MAX_TRACKS) throw new Error(trackLimit);
@@ -315,9 +419,16 @@ export function importMidi(bytes: Uint8Array, name: string, t: Translate = origi
       group.forEach(track => { track.pianoPair = pair; });
     }
   }
+  let currentTempo = bpm;
+  const tempoChanges = [...tempos].sort(([a], [b]) => a - b).flatMap(([tick, bpm]) => {
+    if (tick === 0 || tick >= count * capacity || bpm === currentTempo) return [];
+    currentTempo = bpm;
+    return [{ tick, bpm }];
+  });
   const score = validateScore({
     title: shortName(name.split(/[/\\]/).pop()!.replace(/\.midi?$/i, ''), 200) || t('导入乐谱'),
-    composer: '', bpm, meter: signature, key: midiKeys[keyCode] ?? 'C', tracks: tracks.length ? tracks : newPianoTracks(count, t),
+    composer: '', bpm, tempoChanges: tempoChanges.length ? tempoChanges : undefined,
+    meter: signature, key: key ?? 'C', tracks: tracks.length ? tracks : newPianoTracks(count, t),
   });
   return { score, warnings: [...warnings].map(warning => t(warning)) };
 }

@@ -229,7 +229,7 @@ struct MeasureScope {
 impl MeasureScope {
     fn validate_proposal(&self, proposal: &Value) -> Result<(), String> {
         let allowed = proposal["appendBars"].as_u64() == Some(0)
-            && ["title", "bpm", "meter", "key"]
+            && ["title", "bpm", "tempoChanges", "meter", "key"]
                 .iter()
                 .all(|field| proposal[*field].is_null())
             && proposal["measures"].as_array().is_some_and(|edits| {
@@ -695,6 +695,13 @@ mod tests {
                 .success
         );
         assert!(workspace.direct_proposal(outside).is_err());
+        let timing = json!({"appendBars":0,"measures":[],"tempoChanges":[{"tick":480,"bpm":84}]});
+        assert!(
+            !workspace
+                .execute(EDIT_DRAFT, json!({"proposal":timing}))
+                .success
+        );
+        assert!(workspace.direct_proposal(timing).is_err());
         assert!(!workspace.execute(EDIT_DRAFT, edit(&[62], 1, 1)).success);
         assert_eq!(
             workspace.final_proposal()["measures"],

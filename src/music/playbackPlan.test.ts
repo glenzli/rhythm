@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { blankScore, type Instrument, type ScoreProposal } from './score';
 import { PlaybackPlan, playbackTick, playbackWindow, proposalBarSpan } from './playbackPlan';
+import { tempoTimeline } from './tempo';
 
 function sample(tick: number, duration = 120, instrument: Instrument = 'piano') {
   return { event: { tick, duration, instrument } };
@@ -34,6 +35,18 @@ describe('playback windows and scheduling', () => {
     expect(playbackTick(window, 240, 60, true)).toBe(200);
     expect(playbackTick(window, 240, 490, true)).toBe(230);
     expect(playbackTick(window, 240, 61, false)).toBe(300);
+  });
+
+  it('schedules a loop in elapsed audio time when its two bars have different tempos', () => {
+    const tempo = tempoTimeline({ bpm: 120, tempoChanges: [{ tick: 1920, bpm: 60 }] });
+    const held = sample(1440, 960);
+    const next = sample(1920, 480);
+    const plan = new PlaybackPlan([held, next], { start: 0, end: 3840 }, 1680, true, tempo.secondsAt);
+    expect(plan.take(1, -.01)).toEqual([
+      { sample: held, at: 0, elapsed: .25, remaining: 1.25, passEnd: 4.25 },
+      { sample: next, at: .25, elapsed: 0, remaining: 1, passEnd: 4.25 },
+    ]);
+    expect(plan.take(6, 3).map(note => note.at)).toEqual([5.75]);
   });
 
   it('includes the last original bar with a new ending and uses the entire score for global changes', () => {

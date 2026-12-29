@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { Activity, ArrowUp, AtSign, Check, ChevronDown, FileAudio, FileMusic, History, Loader2, MessageCircle, Mic,
   Play, Plus, RefreshCw, Square, Target, X } from 'lucide-react';
-import { applyProposal, barCount, getTrack, id, rangeLabel, trackLabel, type MeasureRange, type Score, type Selection, type ScoreProposal } from '../music/score';
+import { applyProposal, barCount, getTrack, id, noteVoice, rangeLabel, trackLabel, type MeasureRange, type Score, type Selection, type ScoreProposal } from '../music/score';
 import { proposalBarSpan, type BarSpan } from '../music/playbackPlan';
 import { newCodexSession, type Material } from '../project/storage';
 import { quantity } from '../i18n';
@@ -142,7 +142,7 @@ export default function CodexDock(props: Props) {
           score,
           interfaceLanguage: language,
           target: wholeScore ? { scope: 'score' } : editRange ? { scope: 'range', ...editRange }
-            : { scope: 'auto', trackId: selection.trackId, bar: selection.bar, start: selection.start },
+            : { scope: 'auto', trackId: selection.trackId, bar: selection.bar, start: selection.start, voice: noteVoice(selection) },
           previousDraftProposal: previousProposal ?? null,
           workingNotes: session.workingNotes,
           conversationHistory: recoveryHistory(turns),
@@ -253,6 +253,7 @@ export default function CodexDock(props: Props) {
               <p>{[turn.proposal.measures.length ? quantity(language, turn.proposal.measures.length, '个小节修改', 'measure edited', 'measures edited') : '',
                 turn.proposal.appendBars ? t('新增 {measures}', { measures: quantity(language, turn.proposal.appendBars, '小节', 'measure') }) : '',
                 turn.proposal.bpm !== null ? turn.proposal.bpm + ' BPM' : '',
+                turn.proposal.tempoChanges != null ? t('更新速度标记') : '',
                 turn.proposal.meter || '', turn.proposal.key ? t('调号 {key}', { key: turn.proposal.key }) : '',
                 turn.proposal.title !== null ? t('更新标题') : ''].filter(Boolean).join(' · ') || t('乐谱调整')}</p>
               {turn.status === 'applied' ? <span className="applied"><Check size={14}/> {t('已应用修改')}</span>

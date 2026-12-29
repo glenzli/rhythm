@@ -34,6 +34,54 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn exports_only_unmuted_solo_stems_and_keeps_mixer_in_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mixed = score();
+    mixed["tracks"][0]["solo"] = true.into();
+    mixed["tracks"][0]["pan"] = (-100).into();
+    mixed["tracks"][0]["volume"] = 44.into();
+    mixed["tracks"][2]["solo"] = true.into();
+    let mut export = PendingExport::new(
+        &Launch::Standalone,
+        Some(dir.path().to_str().unwrap().into()),
+        mixed.clone(),
+        0,
+        4,
+    )
+    .unwrap();
+    assert_eq!(export.manifest.tracks.len(), 1);
+    assert_eq!(export.manifest.tracks[0].id, "right");
+    complete(&mut export, 3);
+    let manifest = PathBuf::from(export.publish().unwrap());
+    assert_eq!(
+        read_json(&manifest.with_file_name(SCORE_FILE))["score"],
+        mixed
+    );
+}
+
+#[test]
+fn mixdown_writes_in_order_and_publishes_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("score.wav");
+    fs::write(&path, b"previous").unwrap();
+    let mut export = PendingMixExport::new(&path, 2).unwrap();
+    assert!(export.append(4, &[0; 4]).is_err());
+    assert!(export.append(0, &[0; 3]).is_err());
+    export.append(0, &[1, 2, 3, 4]).unwrap();
+    assert!(export.publish().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"previous");
+
+    let mut export = PendingMixExport::new(&path, 2).unwrap();
+    export.append(0, &[1, 2, 3, 4]).unwrap();
+    export.append(4, &[5, 6, 7, 8]).unwrap();
+    export.publish().unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [wav_header(2).as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]].concat()
+    );
+}
+
+#[test]
 fn publishes_only_complete_takes_and_keeps_previous_versions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("request.json");
@@ -128,6 +176,23 @@ fn standalone_uses_the_selected_measure_length() {
     )
     .unwrap();
     assert_eq!(export.manifest.frames, 1957 * FRAMES_PER_MS);
+}
+
+#[test]
+fn standalone_uses_tempo_marks_inside_the_score_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut score = score();
+    score["tempoChanges"] = json!([{"tick":1440,"bpm":60},{"tick":2160,"bpm":120}]);
+    let export = PendingExport::new(
+        &Launch::Standalone,
+        Some(dir.path().display().to_string()),
+        score,
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(export.manifest.frames, 108_000);
+    assert_eq!(export.manifest.source.tempo_bpm, 60);
 }
 
 #[test]

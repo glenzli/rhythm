@@ -8,6 +8,7 @@ mod audio_render;
 mod codex;
 mod codex_audio;
 mod codex_music_tools;
+mod midi_input;
 mod project_io;
 mod score_draft;
 mod titlebar;
@@ -34,8 +35,10 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(codex::Jobs::default())
+        .manage(midi_input::Input::default())
         .manage(wave)
         .manage(wave_audio::Exports::default())
+        .manage(wave_audio::MixExports::default())
         .setup(|app| {
             audio_output::watch(app.handle());
             Ok(())
@@ -48,12 +51,19 @@ fn main() {
             codex::codex_chat,
             codex::cancel_codex,
             titlebar::align_native_titlebar,
+            midi_input::midi_devices,
+            midi_input::midi_connect,
+            midi_input::midi_disconnect,
+            midi_input::midi_mark_stop,
             wave_audio::read_wave_launch,
             wave_audio::read_wave_reference,
             wave_audio::begin_wave_export,
             wave_audio::write_wave_chunk,
             wave_audio::finish_wave_export,
-            wave_audio::abort_wave_export
+            wave_audio::abort_wave_export,
+            wave_audio::begin_mix_export,
+            wave_audio::write_mix_chunk,
+            wave_audio::finish_mix_export
         ])
         .build(context)
         .expect("Rhythm failed to start")

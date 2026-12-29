@@ -1,7 +1,7 @@
 use crate::{
     audio_analysis::{rounded, SegmentAnalysis},
     audio_pcm::{decode_bytes, SAMPLE_RATE},
-    score_draft::{Instrument, RenderNote},
+    score_draft::{Instrument, RenderNote, DEFAULT_VELOCITY},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,6 +13,17 @@ struct Sample {
     instrument: Instrument,
     midi: u8,
     file: String,
+    #[serde(rename = "velocityLayer")]
+    velocity_layer: Option<u8>,
+    #[serde(rename = "loop")]
+    sustain_loop: Option<SampleLoop>,
+    release: Option<f64>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct SampleLoop {
+    start: f64,
+    end: f64,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +48,12 @@ impl SampleBank {
 
     fn asset(&self, name: &str) -> Result<Vec<u8>, String> {
         // Names come exclusively from the bundled manifest, never tool arguments.
-        if Path::new(name).file_name().and_then(|value| value.to_str()) != Some(name) {
+        let filename = name.strip_prefix("piano/").unwrap_or(name);
+        if Path::new(filename)
+            .file_name()
+            .and_then(|value| value.to_str())
+            != Some(filename)
+        {
             return Err("Invalid instrument sample name".into());
         }
         if let Some(app) = &self.app {
@@ -56,7 +72,12 @@ impl SampleBank {
         Err(format!("Instrument asset unavailable: {name}"))
     }
 
-    fn sample(&mut self, instrument: Instrument, midi: u8) -> Result<(u8, &[f32]), String> {
+    fn sample(
+        &mut self,
+        instrument: Instrument,
+        midi: u8,
+        layer: Option<u8>,
+    ) -> Result<(Sample, &[f32]), String> {
         if self.manifest.is_none() {
             self.manifest = Some(
                 serde_json::from_slice(&self.asset("manifest.json")?)
@@ -69,7 +90,7 @@ impl SampleBank {
             .unwrap()
             .samples
             .iter()
-            .filter(|sample| sample.instrument == instrument)
+            .filter(|sample| sample.instrument == instrument && sample.velocity_layer == layer)
             .min_by_key(|sample| sample.midi.abs_diff(midi))
             .cloned()
             .ok_or("Instrument samples unavailable")?;
@@ -82,46 +103,66 @@ impl SampleBank {
             self.decoded
                 .insert(sample.file.clone(), decode_bytes(bytes, extension)?.samples);
         }
-        Ok((sample.midi, &self.decoded[&sample.file]))
+        let decoded = &self.decoded[&sample.file];
+        Ok((sample, decoded))
     }
 
     pub fn render(&mut self, notes: &[RenderNote], duration: f64) -> Result<Vec<f32>, String> {
         let mut mix = vec![0.0_f32; (duration * SAMPLE_RATE as f64).round() as usize];
+        let mut closed_hats: HashMap<&str, Vec<f64>> = HashMap::new();
+        for note in notes
+            .iter()
+            .filter(|note| note.instrument == Instrument::Drums && note.midi == 42)
+        {
+            closed_hats
+                .entry(&note.track_id)
+                .or_default()
+                .push(note.start);
+        }
+        for times in closed_hats.values_mut() {
+            times.sort_by(f64::total_cmp);
+        }
         for note in notes {
             let start = (note.start * SAMPLE_RATE as f64).round() as usize;
             if start >= mix.len() {
                 continue;
             }
-            let (base_pitch, sample) = self.sample(note.instrument, note.midi)?;
-            let rate = 2.0_f64.powf((note.midi as f64 - base_pitch as f64) / 12.0);
-            let level = match note.instrument {
+            let instrument_level = match note.instrument {
                 Instrument::Piano => 0.65,
+                Instrument::ElectricPiano => 0.51,
                 Instrument::Guitar => 0.43,
+                Instrument::SteelGuitar => 0.48,
+                Instrument::CleanGuitar => 0.49,
+                Instrument::ElectricBass => 0.55,
+                Instrument::Cello => 0.46,
+                Instrument::Strings => 0.42,
+                Instrument::Flute => 0.37,
+                Instrument::Pad => 0.33,
+                Instrument::Marimba => 0.52,
                 Instrument::Drums => 0.4,
             };
-            let release = if note.instrument == Instrument::Piano {
-                0.19
-            } else {
-                0.11
-            };
-            let sounding = if note.instrument == Instrument::Drums {
-                (sample.len() as f64 / SAMPLE_RATE as f64).min(2.5)
-            } else {
-                note.duration
-            };
-            let length = ((sounding + release) * SAMPLE_RATE as f64).ceil() as usize;
-            for (index, output) in mix[start..].iter_mut().take(length).enumerate() {
-                let position = index as f64 * rate;
-                let left = position as usize;
-                if left + 1 >= sample.len() {
-                    break;
+            let mut limit = f64::INFINITY;
+            if note.instrument == Instrument::Drums && note.midi == 46 {
+                if let Some(times) = closed_hats.get(note.track_id.as_str()) {
+                    if let Some(close) = times.get(times.partition_point(|time| *time < note.start))
+                    {
+                        limit = close - note.start;
+                    }
                 }
-                let fraction = position.fract() as f32;
-                let value = sample[left] * (1.0 - fraction) + sample[left + 1] * fraction;
-                let time = index as f64 / SAMPLE_RATE as f64;
-                let envelope =
-                    (time / 0.004).min(1.0) * (1.0 - (time - sounding).max(0.0) / release).max(0.0);
-                *output += value * (envelope * level * 0.75) as f32;
+            }
+            for (layer, weight) in velocity_mix(note.instrument, note.velocity) {
+                if weight == 0.0 {
+                    continue;
+                }
+                let (preset, sample) = self.sample(note.instrument, note.midi, layer)?;
+                render_sample(
+                    note,
+                    &preset,
+                    sample,
+                    &mut mix[start..],
+                    limit,
+                    instrument_level * note.gain * weight,
+                );
             }
         }
         let peak = mix.iter().map(|value| value.abs()).fold(0.0, f32::max);
@@ -132,11 +173,90 @@ impl SampleBank {
     }
 }
 
+fn velocity_mix(instrument: Instrument, velocity: u8) -> [(Option<u8>, f64); 2] {
+    if instrument != Instrument::Piano {
+        return [
+            (None, f64::from(velocity) / f64::from(DEFAULT_VELOCITY)),
+            (None, 0.0),
+        ];
+    }
+    for (layer, split) in [(1, 32), (2, 64), (3, 96)] {
+        if velocity <= split - 8 {
+            return [(Some(layer), 1.0), (None, 0.0)];
+        }
+        if velocity < split + 7 {
+            let phase = f64::from(velocity - (split - 8)) / 15.0 * std::f64::consts::FRAC_PI_2;
+            return [(Some(layer), phase.cos()), (Some(layer + 1), phase.sin())];
+        }
+    }
+    [(Some(4), 1.0), (None, 0.0)]
+}
+
+fn render_sample(
+    note: &RenderNote,
+    preset: &Sample,
+    sample: &[f32],
+    mix: &mut [f32],
+    limit: f64,
+    level: f64,
+) {
+    let rate = 2.0_f64.powf((f64::from(note.midi) - f64::from(preset.midi)) / 12.0);
+    let loop_frames = preset
+        .sustain_loop
+        .map(|points| {
+            let frame = |seconds: f64| (seconds * SAMPLE_RATE as f64).round() as usize;
+            frame(points.start)..frame(points.end).min(sample.len())
+        })
+        .filter(|frames| !frames.is_empty());
+    let mut release = preset
+        .release
+        .unwrap_or(if note.instrument == Instrument::Piano {
+            0.19
+        } else {
+            0.11
+        });
+    let mut sounding = if note.instrument == Instrument::Drums {
+        (sample.len() as f64 / SAMPLE_RATE as f64).min(2.5)
+    } else {
+        note.duration
+    };
+    if limit < sounding + release {
+        release = limit.min(0.006);
+        sounding = limit - release;
+    }
+    let length = ((sounding + release) * SAMPLE_RATE as f64).ceil() as usize;
+    for (index, output) in mix.iter_mut().take(length).enumerate() {
+        let time = index as f64 / SAMPLE_RATE as f64;
+        let mut position = (index as f64 + note.sample_offset * SAMPLE_RATE as f64) * rate;
+        if let Some(frames) = &loop_frames {
+            if position >= frames.end as f64 {
+                position =
+                    frames.start as f64 + (position - frames.end as f64) % frames.len() as f64;
+            }
+        }
+        let left = position as usize;
+        let mut right = left + 1;
+        if let Some(frames) = &loop_frames {
+            if right >= frames.end {
+                right = frames.start;
+            }
+        }
+        if right >= sample.len() {
+            break;
+        }
+        let fraction = position.fract() as f32;
+        let value = sample[left] * (1.0 - fraction) + sample[right] * fraction;
+        let envelope =
+            (time / 0.004).min(1.0) * (1.0 - (time - sounding).max(0.0) / release).max(0.0);
+        *output += value * (envelope * level * 0.75) as f32;
+    }
+}
+
 pub fn compare(source: &SegmentAnalysis, notes: &[RenderNote]) -> Value {
     let duration = source.end - source.start;
     let mut planned: Vec<_> = notes
         .iter()
-        .filter(|note| note.start < duration)
+        .filter(|note| note.start < duration && note.sample_offset == 0.0)
         .map(|note| source.start + note.start)
         .collect();
     planned.sort_by(f64::total_cmp);
@@ -246,4 +366,105 @@ pub fn compare(source: &SegmentAnalysis, notes: &[RenderNote]) -> Value {
         "lowPitchSupportCount":low_support.len(),"lowPitchSupportNotes":low_support.iter().take(160).collect::<Vec<_>>(),
         "activeChromaSimilarity":average(&similarities),
         "interpretation":"Heuristic feedback, not ground-truth transcription accuracy. The original mix can contain additional instruments, and harmonics may mask or mimic pitches. Draft rendering uses Rhythm's bundled instrument samples, note timing and approximate gain envelopes. Use the missing attacks, pitch support and the two audio clips to revise the draft; do not maximize coverage by adding unrelated instruments."})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::score_draft::Draft;
+
+    #[test]
+    fn bundled_instruments_render_and_looped_notes_hold_across_bars() {
+        let tracks: Vec<_> = [
+            ("steel-guitar", 64),
+            ("electric-bass", 40),
+            ("cello", 57),
+            ("flute", 69),
+            ("marimba", 72),
+            ("electric-piano", 61),
+            ("clean-guitar", 64),
+            ("strings", 64),
+            ("pad", 60),
+        ]
+        .map(|(instrument, pitch)| {
+            json!({"id": instrument, "name": instrument, "instrument": instrument, "muted": false,
+                "measures": [[{"start": 0, "duration": 1920, "pitches": [pitch]}],
+                    [{"start": 0, "duration": 1920, "pitches": [pitch], "tieFromPrevious": [pitch]}]]})
+        })
+        .into_iter()
+        .collect();
+        let draft = Draft::new(
+            &json!({"title": "Instrument check", "composer": "", "bpm": 120,
+            "meter": "4/4", "key": "C", "tracks": tracks}),
+        )
+        .unwrap();
+        let (duration, notes) = draft.notes(0, 2).unwrap();
+        assert_eq!(notes.len(), 9);
+        let mut bank = SampleBank::new(None);
+        for note in notes {
+            assert_eq!(note.duration, 4.0);
+            let instrument = note.instrument;
+            let sound = bank.render(&[note], duration).unwrap();
+            assert_eq!(sound.len(), SAMPLE_RATE * 4);
+            assert!(sound[..SAMPLE_RATE].iter().any(|value| value.abs() > 0.01));
+            if matches!(
+                instrument,
+                Instrument::Cello | Instrument::Flute | Instrument::Strings | Instrument::Pad
+            ) {
+                assert!(sound[SAMPLE_RATE * 3..]
+                    .iter()
+                    .any(|value| value.abs() > 0.01));
+            }
+        }
+        for midi in [45, 49, 50, 51] {
+            let note = RenderNote {
+                track_id: "kit".into(),
+                bar: 0,
+                instrument: Instrument::Drums,
+                midi,
+                velocity: DEFAULT_VELOCITY,
+                gain: 1.0,
+                start: 0.0,
+                duration: 0.25,
+                sample_offset: 0.0,
+            };
+            let sound = bank.render(&[note], 1.0).unwrap();
+            assert!(
+                sound.iter().any(|value| value.abs() > 0.01),
+                "silent drum {midi}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_hat_chokes_the_open_hat_on_its_own_kit() {
+        let note = |track: &str, midi, start, gain| RenderNote {
+            track_id: track.into(),
+            bar: 0,
+            instrument: Instrument::Drums,
+            midi,
+            velocity: DEFAULT_VELOCITY,
+            gain,
+            start,
+            duration: 0.25,
+            sample_offset: 0.0,
+        };
+        let mut bank = SampleBank::new(None);
+        let choked = bank
+            .render(
+                &[note("kit", 46, 0.0, 1.0), note("kit", 42, 0.12, 0.0)],
+                0.6,
+            )
+            .unwrap();
+        let ringing = bank
+            .render(
+                &[note("kit", 46, 0.0, 1.0), note("other", 42, 0.12, 0.0)],
+                0.6,
+            )
+            .unwrap();
+        let cutoff = SAMPLE_RATE * 12 / 100;
+        assert!(choked[..cutoff].iter().any(|value| value.abs() > 0.001));
+        assert!(choked[cutoff..].iter().all(|value| *value == 0.0));
+        assert!(ringing[cutoff..].iter().any(|value| value.abs() > 0.001));
+    }
 }
