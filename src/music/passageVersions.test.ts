@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { barIdsAfterEdit, capturePassage, passageScope, replacePassage, resolvePassage, samePassage, storePassageVersion,
+import { barIdsAfterEdit, capturePassage, passageNoteChanges, passageScope, replacePassage, resolvePassage, samePassage, storePassageVersion,
   validatePassageVersions } from './passageVersions';
 import { blankScore, type NoteEvent, type Score } from './score';
 
@@ -45,6 +45,34 @@ describe('passage versions', () => {
     expect(resolvePassage(score, original, scope)).toMatchObject({ startBar: 1, endBar: 2 });
     expect(resolvePassage({ ...score, meter: '3/4' }, original, scope)).toBeUndefined();
     expect(resolvePassage({ ...score, tracks: [score.tracks[1]] }, original, scope)).toBeUndefined();
+  });
+
+  it('keeps a late result as a candidate without changing the chosen continuation', () => {
+    const score = writeBar(blankScore(), 0, 0, [note(60)]);
+    const range = { startBar: 0, endBar: 0, trackIds: [score.tracks[0].id] };
+    const scope = passageScope(score, ['a', 'b', 'c', 'd'], range);
+    const original = capturePassage(score, range, 'original');
+    const chosen = capturePassage(writeBar(score, 0, 0, [note(64)]), range, 'chosen');
+    const earlier = capturePassage(writeBar(score, 0, 0, [note(67)]), range, 'late');
+    const groups = storePassageVersion([], scope, original, chosen);
+    const result = storePassageVersion(groups, scope, original, earlier, false);
+    expect(result[0].versions).toEqual([original, chosen, earlier]);
+    expect(result[0].workingId).toBe(chosen.id);
+    expect(storePassageVersion(result, scope, original, earlier, false)).toBe(result);
+  });
+
+  it('marks changed chord heads, new attacks and removed pitches within the previewed scope', () => {
+    const chord = { start: 0, duration: 480, pitches: [60, 64, 67] };
+    const before = writeBar(blankScore(), 0, 0, [chord, note(62, 480), note(59, 960)]);
+    const after = writeBar(writeBar(before, 0, 0, [
+      { ...chord, pitches: [60, 65, 67] }, { ...note(62, 480), duration: 240 }, { ...note(59, 1200), voice: 2 },
+    ]), 1, 0, [note(48)]);
+    const trackId = before.tracks[0].id;
+    const address = (pitch: number, start: number, voice = 1) => ({ trackId, bar: 0, start, voice, pitch });
+    expect(passageNoteChanges(before, after, { startBar: 0, endBar: 0, trackIds: [trackId] })).toEqual({
+      changed: [address(65, 0), address(62, 480), address(59, 1200, 2)],
+      removed: [address(64, 0), address(59, 960)],
+    });
   });
 
   it('uses current accompaniment and timing, replacing notes only on the captured track and measures', () => {

@@ -319,6 +319,14 @@ h1,h2,h3,p { margin: 0; }
 .duration-buttons button.active { background: var(--accent-soft); color: var(--accent); }
 .duration-buttons .dot-button { font-family: inherit; font-weight: 700; font-size: 21px; }
 .notation-toolbar .compact { font-size: 11px; padding: 3px 5px; flex: none; }
+.passage-preview-toolbar { color: var(--accent-ink); background: var(--accent-faint); gap: 7px; }
+.passage-preview-toolbar > svg { flex: none; }
+.passage-preview-toolbar > strong { flex: none; font-size: 12px; }
+.passage-preview-toolbar > button { margin-left: auto; }
+.passage-preview-legend { display: flex; flex-wrap: wrap; gap: 2px 9px; min-width: 0; color: var(--muted); font-size: 10px; }
+.passage-preview-legend span { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.passage-preview-legend i { width: 9px; height: 7px; border: 1px solid; border-radius: 50%; color: var(--accent); }
+.passage-preview-legend .removed { color: var(--danger); background: linear-gradient(145deg, transparent 44%, currentColor 45% 55%, transparent 56%); }
 .note-pick-trigger[aria-pressed="true"], .note-scope-locks .text-button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); }
 .note-pick-count, .note-pick-help { flex: none; padding: 0 4px; font-size: 11px; white-space: nowrap; }
 .note-pick-count { color: var(--accent-ink); font-weight: 600; }
@@ -448,6 +456,8 @@ h1,h2,h3,p { margin: 0; }
 .staff-picking-notes:focus { outline: none; }
 .staff-note-pick-marker { pointer-events: none; fill: none; stroke: none; }
 .staff-note-pick-marker.picked { stroke: var(--accent); stroke-width: 1.75; vector-effect: non-scaling-stroke; }
+.staff-note-pick-marker.passage-changed { stroke: var(--accent); stroke-width: 1.7; vector-effect: non-scaling-stroke; }
+.staff-passage-removed { fill: none; stroke: var(--danger); stroke-width: 1.2; stroke-linecap: round; opacity: .75; pointer-events: none; }
 .staff-note-box { position: fixed; z-index: 4; pointer-events: none; border: 1px solid var(--accent); background: var(--bar-selection); }
 .staff-symbol.symbol-drag-origin { opacity: .32; }
 .staff-note-preview { position: absolute; top: 0; left: 0; width: 100%; height: auto; overflow: visible; pointer-events: none; color: var(--accent); z-index: 1; }

@@ -1,11 +1,19 @@
-import { sameProposalNote } from './proposalReview';
-import { barCount, MAX_BARS, MAX_TRACKS, meters, validateScore,
+import type { Translate } from '../i18n';
+import type { NoteAddress } from './noteEdits';
+import { measureNoteChanges, sameProposalNote } from './proposalReview';
+import { barCount, MAX_BARS, MAX_TRACKS, meters, noteVelocity, noteVoice, validateScore,
   type Instrument, type MeasureRange, type Meter, type NoteEvent, type Score } from './score';
 
 export interface PassageScope { barIds: string[]; trackIds: string[]; meter: Meter }
+export interface PassageTrial { scope: PassageScope; initialVersionId?: string }
 interface PassageTrack { id: string; instrument: Instrument; measures: NoteEvent[][] }
 export interface PassageVersion { id: string; prompt: string; tracks: PassageTrack[] }
 export interface PassageVersions { id: string; scope: PassageScope; versions: PassageVersion[]; workingId?: string }
+export interface PassageNoteChanges { changed: NoteAddress[]; removed: NoteAddress[] }
+
+export function passageVersionLabel(index: number, t: Translate) {
+  return index < 0 ? t('当前谱') : index === 0 ? t('起始版本') : t('版本 {n}', { n: index });
+}
 
 export function barIdsAfterEdit(previous: string[], count: number, seed: string, order?: readonly (number | null)[]) {
   if (!order && previous.length === count) return previous;
@@ -66,15 +74,45 @@ export function replacePassage(score: Score, range: MeasureRange, version: Passa
   return checked;
 }
 
-export function storePassageVersion(groups: PassageVersions[], scope: PassageScope, before: PassageVersion, after: PassageVersion) {
+export function passageNoteChanges(before: Score, after: Score, range: MeasureRange): PassageNoteChanges {
+  const changed: NoteAddress[] = [];
+  const removed: NoteAddress[] = [];
+  for (const track of after.tracks) {
+    if (!range.trackIds.includes(track.id)) continue;
+    const original = before.tracks.find(item => item.id === track.id)!;
+    for (let bar = range.startBar; bar <= range.endBar; bar++) {
+      if (original.measures[bar] === track.measures[bar]) continue;
+      for (const { before: prior, after: next } of measureNoteChanges(original.measures[bar], track.measures[bar])) {
+        if (prior) {
+          for (const pitch of prior.pitches) {
+            if (!next?.pitches.includes(pitch)) removed.push({ trackId: track.id, bar, start: prior.start, voice: noteVoice(prior), pitch });
+          }
+        }
+        if (next) {
+          for (const pitch of next.pitches) {
+            if (!prior?.pitches.includes(pitch) || prior.duration !== next.duration
+              || noteVelocity(prior, pitch) !== noteVelocity(next, pitch)
+              || !!prior.tieFromPrevious?.includes(pitch) !== !!next.tieFromPrevious?.includes(pitch)) {
+              changed.push({ trackId: track.id, bar, start: next.start, voice: noteVoice(next), pitch });
+            }
+          }
+        }
+      }
+    }
+  }
+  return { changed, removed };
+}
+
+export function storePassageVersion(groups: PassageVersions[], scope: PassageScope, before: PassageVersion, after: PassageVersion,
+  advanceWorkingVersion = true) {
   const previous = groups.find(group => group.id === passageScopeKey(scope));
   const match = previous?.versions.find(version => samePassage(version, after));
-  if (previous && match && match.id === previous.workingId) return groups;
+  if (previous && match && (!advanceWorkingVersion || match.id === previous.workingId)) return groups;
   if (previous) return groups.map(group => group === previous ? {
-    ...group, workingId: match?.id ?? after.id,
+    ...group, workingId: advanceWorkingVersion ? match?.id ?? after.id : group.workingId,
     versions: match ? group.versions : [...group.versions, after],
   } : group);
-  return [...groups, { id: passageScopeKey(scope), scope, versions: [before, after], workingId: after.id }];
+  return [...groups, { id: passageScopeKey(scope), scope, versions: [before, after], workingId: advanceWorkingVersion ? after.id : undefined }];
 }
 
 function validIds(ids: unknown, limit: number): ids is string[] {

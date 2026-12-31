@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ReactNode, type SetStateAction } from 'react';
 import {
   ArrowDownUp, AudioLines, AudioWaveform, Check, ChevronDown, ChevronLeft, ChevronRight, CircleX, ClipboardPaste, Copy, Download, Drum, FileAudio, FileMusic,
-  FilePlus2, FolderOpen, Guitar, Library, ListMusic, Loader2, Metronome, Mic, Minus,
+  FilePlus2, FolderOpen, Guitar, Layers, Library, ListMusic, Loader2, Metronome, Mic, Minus,
   Music, Music2, MousePointer2, Pause, Piano, Play, Plus, Redo2, Repeat2, Save, SkipBack, Square, SquareDashed, Trash2, Undo2, Volume2, VolumeX, Wind,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -15,8 +15,8 @@ import { acceptProposal, comparisonProposalScore } from './music/proposalReview'
 import { applyReviewedNotes, noteAddressKey, notePlaybackWindow, noteSpan, reviewNoteProposal, selectedNoteAt, type NoteAddress } from './music/noteEdits';
 import { changeTempo, tempoTimeline } from './music/tempo';
 import { shapePassageVelocity, tieCandidate, toggleTie } from './music/passages';
-import { barIdsAfterEdit, passageScope, passageScopeKey, replacePassage, resolvePassage, storePassageVersion,
-  type PassageScope, type PassageVersion, type PassageVersions as PassageGroup } from './music/passageVersions';
+import { barIdsAfterEdit, passageNoteChanges, passageScope, passageScopeKey, passageVersionLabel, replacePassage, resolvePassage, storePassageVersion,
+  type PassageNoteChanges, type PassageTrial, type PassageVersion, type PassageVersions as PassageGroup } from './music/passageVersions';
 import { clearPedal, setPedalAt, unionPedal } from './music/pedal';
 import { useMaterialPlayback } from './music/materialPlayback';
 import { sourceAlignment } from './music/sourceAlignment';
@@ -107,6 +107,9 @@ interface ComparisonPassage {
 }
 interface NoteReviewFocus { turnId: string; editIds?: number[]; useCurrentNotes: boolean }
 interface PassageSelection { passageId: string; versionId?: string }
+interface PassageAudition extends PassageSelection {
+  preview?: { score: Score; changes: PassageNoteChanges };
+}
 
 function noteReviewPassage(score: Score, turn: ChatTurn, selected?: NoteAddress[], editIds?: number[]): ComparisonPassage {
   const review = reviewNoteProposal(score, turn);
@@ -263,9 +266,10 @@ export default function App() {
   const [attached, setAttached] = useState<string[]>([]);
   const [conversation, setConversation] = useState<ChatTurn[]>([]);
   const [passages, setPassages] = useState<PassageGroup[]>([]);
-  const [trialScope, setTrialScope] = useState<PassageScope>();
+  const [passageTrial, setPassageTrial] = useState<PassageTrial>();
+  const latestPassageTrials = useRef(new Map<string, PassageTrial>());
   const [passageSelection, setPassageSelection] = useState<PassageSelection>();
-  const [passageAudition, setPassageAudition] = useState<PassageSelection>();
+  const [passageAudition, setPassageAudition] = useState<PassageAudition>();
   const [passageLoop, setPassageLoop] = useState(true);
   const [codexSession, setCodexSession] = useState(() => initial.codexSession ?? newCodexSession());
   const sourceReferences = history.references;
@@ -360,12 +364,19 @@ export default function App() {
   }, [score, track, selection]);
   const range = selectionRange && selectionRange.endBar < barCount(score)
     && selectionRange.trackIds.every(trackId => score.tracks.some(item => item.id === trackId)) ? selectionRange : null;
+  const trialScope = passageTrial?.scope;
   const trialRange = trialScope && resolvePassage(score, history.barIds, trialScope);
   const browsedPassage = passages.find(group => group.id === passageSelection?.passageId)
     ?? passages.find(group => trialScope && group.id === passageScopeKey(trialScope))
     ?? (!trialScope ? passages.at(-1) : undefined);
   const auditionedPassage = passages.find(group => group.id === passageAudition?.passageId);
   const auditionedRange = auditionedPassage && resolvePassage(score, history.barIds, auditionedPassage.scope);
+  const passagePreview = passageAudition?.preview;
+  const staffScore = passagePreview?.score ?? score;
+  const displayedStaffTracks = useMemo(() => passagePreview
+    ? staffTracks(passagePreview.score, getTrack(passagePreview.score, track.id)) : visibleTracks,
+  [passagePreview, track.id, visibleTracks]);
+  const staffEditable = mode === 'edit' && !passagePreview;
   const selectedNotes = useMemo(() => pickedNotes.filter(address => selectedNoteAt(score, address)), [pickedNotes, score]);
   const rangeTracks = useMemo(() => range ? score.tracks.filter(item => range.trackIds.includes(item.id)
     && item.measures.slice(range.startBar, range.endBar + 1).some(events => events.length)) : [], [range, score.tracks]);
@@ -1146,39 +1157,55 @@ export default function App() {
       }
     } catch (failure) { setError(message(failure)); }
   }
-  function beginPassageTrial(group?: PassageGroup) {
+  function beginPassageTrial(group?: PassageGroup, version?: PassageVersion) {
     const scope = group?.scope ?? passageScope(score, history.barIds, range ?? measureRange(score, current, current));
     if (!resolvePassage(score, history.barIds, scope)) return;
-    setTrialScope(scope);
-    setPassageSelection({ passageId: passageScopeKey(scope) });
+    const passageId = passageScopeKey(scope);
+    const saved = group ?? passages.find(item => item.id === passageId);
+    const trial = { scope, initialVersionId: version?.id ?? saved?.workingId };
+    latestPassageTrials.current.set(passageId, trial);
+    setPassageTrial(trial);
+    setPassageSelection({ passageId, versionId: version?.id });
+    if (version && saved?.workingId !== version.id) {
+      setPassages(previous => previous.map(item => item.id === passageId ? { ...item, workingId: version.id } : item));
+    }
+  }
+  function endPassageTrial() { setPassageTrial(undefined); }
+  function returnToScore() {
+    stopComparison();
+    setPassageAudition(undefined);
   }
   function browsePassage(next: PassageSelection) {
-    if (passageAudition && passageAudition.passageId !== next.passageId) {
-      stopComparison();
-      setPassageAudition(undefined);
-    }
+    if (passageAudition && passageAudition.passageId !== next.passageId) returnToScore();
     setPassageSelection(next);
   }
-  function savePassageVersion(scope: PassageScope, before: PassageVersion, after: PassageVersion) {
-    setPassages(previous => storePassageVersion(previous, scope, before, after));
+  function savePassageVersion(trial: PassageTrial, before: PassageVersion, after: PassageVersion) {
+    const advance = latestPassageTrials.current.get(passageScopeKey(trial.scope)) === trial;
+    setPassages(previous => storePassageVersion(previous, trial.scope, before, after, advance));
   }
   function auditionPassage(group: PassageGroup, version?: PassageVersion) {
     try {
       const range = resolvePassage(score, history.barIds, group.scope);
       if (!range) throw new Error('候选版本对应的乐段已变化。');
       const bounds = playbackWindow(score, range);
-      const versionScore = version && replacePassage(score, range, version, true);
-      const corresponding = passageAudition?.passageId === group.id;
-      if (!corresponding) { stopComparison(); playback.stop(); playback.seek(bounds.start); }
       const next = { passageId: group.id, versionId: version?.id ?? '' };
+      const corresponding = passageAudition?.passageId === group.id;
+      const sameVersion = corresponding && passageAudition.versionId === next.versionId;
+      if (sameVersion && comparisonRun.current) { stopComparison(); return; }
+      const versionScore = version && replacePassage(score, range, version, true);
+      const preview = versionScore ? { score: versionScore, changes: passageNoteChanges(score, versionScore, range) } : undefined;
+      if (mode === 'arrange') switchMode('edit');
+      if (!corresponding && !visibleTracks.some(item => range.trackIds.includes(item.id))) {
+        setSelection({ trackId: range.trackIds[0], bar: range.startBar, start: 0 });
+      }
       setPassageSelection(next);
-      setPassageAudition(next);
+      setPassageAudition({ ...next, preview });
       setComparisonOpen(false);
       setNoteReviewFocus(null);
       playComparison(version ? 'proposal' : 'score', undefined, {
         span: range, bounds, notes: false, versionComparison: true,
         proposal: versionScore && version ? { id: `passage:${version.id}`, version: versionScore } : undefined,
-      }, corresponding && passageAudition?.versionId === next.versionId);
+      }, false);
     } catch (failure) { setError(message(failure)); }
   }
   function applyPassageVersion(group: PassageGroup, version: PassageVersion) {
@@ -1187,6 +1214,12 @@ export default function App() {
       if (!range) throw new Error('候选版本对应的乐段已变化。');
       const candidate = replacePassage(score, range, version);
       commit(candidate);
+      latestPassageTrials.current.delete(group.id);
+      if (trialScope && passageScopeKey(trialScope) === group.id) {
+        const trial = { scope: group.scope };
+        latestPassageTrials.current.set(group.id, trial);
+        setPassageTrial(trial);
+      }
       setPassages(previous => previous.map(item => item.id === group.id ? { ...item, workingId: undefined } : item));
       setPassageSelection({ passageId: group.id, versionId: version.id });
     } catch (failure) { setError(message(failure)); }
@@ -1357,7 +1390,8 @@ export default function App() {
     setComparisonReference(undefined);
     setNoteReviewFocus(null);
     setPassages(project.passages ?? []);
-    setTrialScope(undefined);
+    latestPassageTrials.current.clear();
+    setPassageTrial(undefined);
     setPassageSelection(undefined);
     setPassageAudition(undefined);
     setTransposeOpen(false);
@@ -1627,6 +1661,7 @@ export default function App() {
       return;
     }
     if (menu === 'track' && event.target instanceof Node && trackPicker.current?.contains(event.target)) return;
+    if (event.key === 'Escape' && passagePreview) { event.preventDefault(); returnToScore(); return; }
     if (event.key === 'Escape' && movingSection) { event.preventDefault(); setMovingSection(false); return; }
     if (event.key === 'Escape' && noteEntry) { event.preventDefault(); setNoteEntry(false); return; }
     if (event.key === 'Escape' && comparisonRun.current) { event.preventDefault(); stopComparison(); return; }
@@ -1637,28 +1672,28 @@ export default function App() {
     const key = event.key.toLowerCase();
     const command = (event.metaKey || event.ctrlKey) && !event.altKey;
     const scoreHasFocus = event.target instanceof Element && !!event.target.closest('.staff-editable, .bar-grid, .score-status, .arrangement-view');
-    if (mode !== 'listen' && !pickingNotes && command && !event.shiftKey && !event.repeat && scoreHasFocus && window.getSelection()?.isCollapsed !== false) {
+    if (mode !== 'listen' && !passagePreview && !pickingNotes && command && !event.shiftKey && !event.repeat && scoreHasFocus && window.getSelection()?.isCollapsed !== false) {
       if (key === 'c') { event.preventDefault(); copyPassage(); return; }
       if (key === 'v' && measureClipboard) { event.preventDefault(); pastePassage(); return; }
     }
     if ((event.metaKey || event.ctrlKey) && key === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
-    else if (mode === 'edit' && event.key.toLowerCase() === 'v' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    else if (staffEditable && event.key.toLowerCase() === 'v' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault(); setNoteEntry(false); exitNotePicking();
     }
-    else if (mode === 'edit' && event.key.toLowerCase() === 'n' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+    else if (staffEditable && event.key.toLowerCase() === 'n' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
       event.preventDefault(); toggleNoteEntry();
     }
     else if (pickingNotes && ['r', 't', 'arrowup', 'arrowdown', 'delete', 'backspace'].includes(key)) return;
-    else if (mode === 'edit' && !range && event.key.toLowerCase() === 'r' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+    else if (staffEditable && !range && event.key.toLowerCase() === 'r' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
       event.preventDefault(); toggleRest();
     }
-    else if (mode === 'edit' && !range && key === 't' && !command && !event.altKey && !event.repeat && scoreHasFocus) {
+    else if (staffEditable && !range && key === 't' && !command && !event.altKey && !event.repeat && scoreHasFocus) {
       event.preventDefault(); edit(() => toggleTie(score, current));
     }
-    else if (mode === 'edit' && !command && !event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+    else if (staffEditable && !command && !event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
       event.preventDefault(); transpose((event.key === 'ArrowUp' ? 1 : -1) * (event.shiftKey ? 12 : 1));
     }
-    else if ((mode === 'edit' || mode === 'arrange' && scoreHasFocus) && (event.key === 'Delete' || event.key === 'Backspace')) { event.preventDefault(); removeNote(); }
+    else if ((staffEditable || mode === 'arrange' && scoreHasFocus) && (event.key === 'Delete' || event.key === 'Backspace')) { event.preventDefault(); removeNote(); }
     else if (event.code === 'Space' && !(event.target instanceof Element && event.target.closest('button, [role="button"]'))) { event.preventDefault(); playScore(); }
   });
   useEffect(() => {
@@ -1916,7 +1951,9 @@ export default function App() {
               const hand = pianoHand(item);
               return <div key={item.id} className={'track-row ' + (item.id === track.id ? 'selected' : '')}>
                 <button className="track-select" onClick={() => {
-                  select({ trackId: item.id, bar: current.bar, start: 0 });
+                  const next = { trackId: item.id, bar: current.bar, start: 0 };
+                  if (passagePreview) setSelection(next);
+                  else select(next);
                 }} aria-label={t('选择音轨 {name}', { name })}>
                   <span className={'track-icon ' + colors[item.instrument]}><Icon size={20}/></span>
                   <span className="track-text"><strong>{name}</strong><small>{t(instrumentSettings[item.instrument].name)}{hand ? ' · ' + t(hand) : ''}</small></span>
@@ -1994,7 +2031,18 @@ export default function App() {
           materials={materials} references={sourceReferences} clock={scoreClock} active={comparisonVariant}
           proposalAvailable={!!comparison.proposal} t={t} onPlay={playComparison} onSeek={seekComparison} onStop={stopComparison}
           onAlign={saveAlignment} onClose={toggleComparison} onImport={() => materialInput.current?.click()}/>}
-        {mode === 'edit' ? <div className="notation-toolbar" aria-label={t('乐谱编辑工具')}>
+        {passagePreview && <div className="notation-toolbar passage-preview-toolbar">
+          <Layers size={16}/>
+          <strong>{t('试听谱面 · {version}', {
+            version: passageVersionLabel(auditionedPassage?.versions.findIndex(version => version.id === passageAudition?.versionId) ?? -1, t),
+          })}</strong>
+          <div className="passage-preview-legend">
+            {passagePreview.changes.changed.length > 0 && <span><i className="changed"/> {t('新增或改动')}</span>}
+            {passagePreview.changes.removed.length > 0 && <span><i className="removed"/> {t('原谱中的音')}</span>}
+          </div>
+          <button type="button" className="text-button compact" onClick={returnToScore}>{t('返回当前谱')}</button>
+        </div>}
+        {staffEditable ? <div className="notation-toolbar" aria-label={t('乐谱编辑工具')}>
           <button type="button" className={'icon-button' + (!noteEntry && !pickingNotes ? ' active' : '')} aria-label={t('鼠标选择')} aria-pressed={!noteEntry && !pickingNotes}
             title={t('鼠标选择 (V / Esc)')} onClick={() => { setNoteEntry(false); setDraggedDuration(null); exitNotePicking(); }}><MousePointer2 size={17}/></button>
           <button type="button" className="text-button compact note-pick-trigger" aria-pressed={pickingNotes}
@@ -2070,28 +2118,30 @@ export default function App() {
           <div className="paper-wrap" style={{ width: zoom + '%' }}>
             <section className="score-paper" aria-label={t('五线谱')}>
               <div className="score-title-area">
-                <input className="score-title" aria-label={t('曲名')} value={title} onChange={event => event.target.value.trim() && commit({ ...score, title: event.target.value })}/>
-                <div className="score-attribution"><span>♩ = {score.bpm}</span><input aria-label={t('作曲者')} placeholder={t('作曲')} value={score.composer} onChange={event => commit({ ...score, composer: event.target.value })}/></div>
+                <input className="score-title" aria-label={t('曲名')} readOnly={!!passagePreview} value={title} onChange={event => event.target.value.trim() && commit({ ...score, title: event.target.value })}/>
+                <div className="score-attribution"><span>♩ = {score.bpm}</span><input aria-label={t('作曲者')} readOnly={!!passagePreview} placeholder={t('作曲')} value={score.composer} onChange={event => commit({ ...score, composer: event.target.value })}/></div>
               </div>
               <div className="score-part"><TrackIcon size={16}/> {track.pianoPair ? t(instrumentSettings[track.instrument].name) : selectedTrack} <span>{track.pianoPair ? t('右手 · 左手') : t(instrumentSettings[track.instrument].name)}</span>
-                {canSplitPianoNotes ? <button className="secondary-button" title={t('C4 以下的音符分配至左手，C4 及以上分配至右手')}
+                {!passagePreview && (canSplitPianoNotes ? <button className="secondary-button" title={t('C4 以下的音符分配至左手，C4 及以上分配至右手')}
                   onClick={() => addOtherPianoHand(true)}><Piano size={13}/> {t('拆分为双手谱表')}</button>
-                  : canAddPianoHand && <button className="secondary-button" onClick={() => addOtherPianoHand()}><Plus size={13}/> {t('添加{hand}谱表', { hand: t(missingHand) })}</button>}
+                  : canAddPianoHand && <button className="secondary-button" onClick={() => addOtherPianoHand()}><Plus size={13}/> {t('添加{hand}谱表', { hand: t(missingHand) })}</button>)}
               </div>
               <Suspense fallback={<div className="staff-loading" role="status"><Loader2 size={16} className="spin"/> {t('正在排版乐谱…')}</div>}>
-                <Staff score={score} tracks={visibleTracks} selection={current} range={range} clock={scoreClock}
+                <Staff score={staffScore} tracks={displayedStaffTracks} selection={current} range={passagePreview ? null : range} clock={scoreClock}
                   playing={playback.playing || comparisonPlaying} showPlayhead={materialPlaying === null || comparisonVariant === 'source'}
-                  loading={transportLoading} zoom={zoom}
-                  editable={mode === 'edit'} entryDuration={mode === 'edit' && noteEntry ? insertDuration : null}
-                  draggedDuration={draggedDuration} pickingNotes={pickingNotes} selectedNotes={selectedNotes} onPickNotes={pickNoteHeads}
-                  onSelect={select} onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
+                  loading={transportLoading} zoom={zoom} passageChanges={passagePreview?.changes}
+                  editable={staffEditable} entryDuration={staffEditable && noteEntry ? insertDuration : null}
+                  draggedDuration={draggedDuration} pickingNotes={!passagePreview && pickingNotes} selectedNotes={selectedNotes} onPickNotes={pickNoteHeads}
+                  onSelect={passagePreview ? next => seekComparison(next.bar * capacity + next.start) : select}
+                  onSelectRange={selectRange} onMove={moveNote} onInsert={insertOnStaff}
                   barsPerSystem={barsPerSystem}/>
               </Suspense>
             </section>
           </div>
         </div>}
         <div className="score-status"><div className="selected-label"><span className="selection-indicator"/>
-          {pickingNotes ? <>{pickedNoteLabel} <span className="muted">· {t('Esc 取消')}</span></>
+          {passagePreview && auditionedRange ? rangeLabel(score, auditionedRange, t)
+          : pickingNotes ? <>{pickedNoteLabel} <span className="muted">· {t('Esc 取消')}</span></>
           : range ? <>{rangeLabel(score, range, t)} <span className="muted">· {quantity(language, range.endBar - range.startBar + 1, '小节', 'measure')} · {t('Esc 取消')}</span></> : noteEntry
             ? <>{t('音符输入')} <span className="muted">· {t(durationLabel(insertDuration))} · {t('点击谱面 · Esc 退出')}</span></>
             : <>{selectedTrack} · {selectedMeasure} <span className="muted">· {active ? noteLabel(track, active.pitches, t) : t('休止符')} · R {restToggleLabel} · {t('Shift 点击选段')}</span></>}
@@ -2112,13 +2162,13 @@ export default function App() {
         onAcceptProposal={applyCompletedProposal} structureRevision={history.structureRevision}
         undoableProposalId={history.past.at(-1)?.application?.turnId} onUndoProposal={undo}
         onNoteAudition={playNoteReview} activeNoteAudition={activeNoteAudition} onNoteReviewSelection={changeNoteReviewSelection}
-        trialScope={trialScope} trialRange={trialRange} barIds={history.barIds} passages={passages}
-        onSavePassage={savePassageVersion} onStopPassageTrial={() => setTrialScope(undefined)} onViewPassage={browsePassage}
+        passageTrial={passageTrial} trialRange={trialRange} barIds={history.barIds} passages={passages}
+        onSavePassage={savePassageVersion} onStopPassageTrial={endPassageTrial} onViewPassage={browsePassage}
         passagePanel={<PassageVersions score={score} barIds={history.barIds} groups={passages} viewed={browsedPassage}
           selectedId={passageSelection?.passageId === browsedPassage?.id ? passageSelection?.versionId : undefined}
           playingId={browsedPassage && passageAudition?.passageId === browsedPassage.id && (comparisonPlaying || transportLoading) ? passageAudition.versionId : undefined}
           trialScope={trialScope} trialRange={trialRange} t={t} onBrowse={passageId => browsePassage({ passageId })}
-          onStart={beginPassageTrial} onStop={() => setTrialScope(undefined)} onAudition={auditionPassage} onApply={applyPassageVersion}/>}
+          onStart={beginPassageTrial} onStop={endPassageTrial} onAudition={auditionPassage} onApply={applyPassageVersion}/>}
         selectionPanel={selectionPanel} scorePanel={scorePanel} materialsPanel={materialPanel}/>
     </div>
     {error && <div className="toast" role="alert" onClick={() => setError('')}>{t(error)}<button onClick={() => setError('')} aria-label={t('关闭提示')}>×</button></div>}

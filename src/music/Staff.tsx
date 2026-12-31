@@ -2,12 +2,13 @@ import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type 
 import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, StaveNote, StaveTie, Stem, Voice } from 'vexflow/bravura';
 import { barTicks, connectedPitches, drumKit, durations, inMeasureRange, measureVoices, NOTE_GRID, noteLabel, noteVoice, pianoHand, slots,
   staffVoices, trackClef, type MeasureRange, type Score, type Selection, type Slot, type StaffVoice, type Track } from './score';
-import { notationKey, playheadAnchors, scoreTickPosition, xAtTick } from './staffGeometry';
+import { notationKey, playheadAnchors, scoreTickPosition, staffPositionOfPitch, xAtTick } from './staffGeometry';
 import type { PlaybackPosition } from './playback';
 import { unionPedal } from './pedal';
 import { measureLayoutKey, useStaffInteraction, type StaffPreview, type StaffMeasureLayout, type StaffVoiceLayout } from './useStaffInteraction';
 import { usePreferences } from '../preferences';
 import { noteAddressKey, type NoteAddress } from './noteEdits';
+import type { PassageNoteChanges } from './passageVersions';
 
 const WIDTH = 776;
 const HEIGHT = 136;
@@ -29,6 +30,7 @@ interface Props {
   draggedDuration: number | null;
   pickingNotes: boolean;
   selectedNotes: readonly NoteAddress[];
+  passageChanges?: PassageNoteChanges;
   onSelect: (selection: Selection, extend?: boolean) => void;
   onSelectRange: (anchor: Selection, end: Selection) => void;
   onPickNotes: (notes: NoteAddress[], action: 'replace' | 'add' | 'toggle') => void;
@@ -76,14 +78,16 @@ function NotePreview({ preview, instrument, height }: { preview: StaffPreview; i
   </svg>;
 }
 
+interface SystemChanges { changed: Set<string>; removed: NoteAddress[] }
 interface DrawingProps extends Pick<Props, 'score' | 'tracks'> {
   first: number;
   count: number;
   layouts: Map<string, StaffMeasureLayout>;
+  changes?: SystemChanges;
 }
 
 function sameDrawing(a: DrawingProps, b: DrawingProps) {
-  if (a.first !== b.first || a.count !== b.count || a.layouts !== b.layouts
+  if (a.first !== b.first || a.count !== b.count || a.layouts !== b.layouts || a.changes !== b.changes
     || a.score.key !== b.score.key || a.score.meter !== b.score.meter || a.tracks.length !== b.tracks.length) return false;
   if (a.score.tempoChanges !== b.score.tempoChanges) {
     const capacity = barTicks(a.score.meter);
@@ -130,7 +134,7 @@ interface SystemProps extends DrawingProps, Pick<Props, 'range' | 'editable' | '
 
 // The engraving has its own memo boundary. A new track array or a move of the
 // playhead should not replace SVG for bars whose note data stayed the same.
-const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, layouts, root }: DrawingProps & { root: RefObject<HTMLDivElement | null> }) {
+const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, layouts, changes, root }: DrawingProps & { root: RefObject<HTMLDivElement | null> }) {
   const { t } = usePreferences();
   const capacity = barTicks(score.meter);
   const [upperTrack, lowerTrack] = tracks;
@@ -269,6 +273,7 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
             const xs = positions.get(slot.start) ?? [];
             xs.push(headX);
             positions.set(slot.start, xs);
+            let changed = false;
             if (slot.rest) layout.rests.set(slot.start, headX);
             else {
               const heads = slot.pitches.map((pitch, i) => {
@@ -277,10 +282,13 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
               });
               layout.notes.set(slot.start, { x: headX, ys: ys.slice(), heads });
               if (group) for (const head of heads) {
+                const key = noteAddressKey({ trackId: track.id, bar, start: slot.start, voice: number, pitch: head.pitch });
+                const marked = changes?.changed.has(key);
+                changed ||= !!marked;
                 const marker = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
-                marker.setAttribute('class', 'staff-note-pick-marker');
+                marker.setAttribute('class', 'staff-note-pick-marker' + (marked ? ' passage-changed' : ''));
                 marker.setAttribute('aria-hidden', 'true');
-                marker.setAttribute('data-note-key', noteAddressKey({ trackId: track.id, bar, start: slot.start, voice: number, pitch: head.pitch }));
+                marker.setAttribute('data-note-key', key);
                 marker.setAttribute('cx', String(head.x));
                 marker.setAttribute('cy', String(head.y));
                 marker.setAttribute('rx', '8');
@@ -312,7 +320,7 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
             const description = [hand ? t(hand) : undefined, t('第 {n} 小节', { n: bar + 1 }),
               polyphonic || number === 2 ? t('声部 {n}', { n: number }) : undefined,
               noteLabel(track, slot.pitches, t), t(durations.find(value => value.ticks === slot.duration)?.label ?? '时值'),
-              slot.tieFromPrevious?.length ? t('延音延续') : undefined];
+              slot.tieFromPrevious?.length ? t('延音延续') : undefined, changed ? t('候选音符改动') : undefined];
             group?.setAttribute('aria-label', description.filter(Boolean).join(t('，')));
             // Compact hit targets keep simultaneous notes independently selectable.
             if (group) {
@@ -384,6 +392,23 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
     const systemEnd = (first + count) * capacity;
     const pedalTrack = lowerTrack ?? upperTrack;
     const ns = 'http://www.w3.org/2000/svg';
+    for (const note of changes?.removed ?? []) {
+      const geometry = renderedMeasures.get(measureLayoutKey(note.trackId, note.bar));
+      const track = rows.find(track => track.id === note.trackId);
+      if (!geometry || !track) continue;
+      const coincident = geometry.voices.get(note.voice)?.notes.get(note.start);
+      const x = Math.max(geometry.left + 9, coincident ? coincident.x - 11 : xAtTick(geometry.playheadAnchors, note.start));
+      const step = staffPositionOfPitch(note.pitch, score.key, track.instrument, trackClef(track));
+      const y = Math.max(8, Math.min(height - 8, geometry.bottomLine - step * geometry.stepHeight));
+      const ghost = document.createElementNS(ns, 'path');
+      ghost.setAttribute('class', 'staff-passage-removed');
+      ghost.setAttribute('data-note-key', noteAddressKey(note));
+      ghost.setAttribute('transform', `translate(${x} ${y})`);
+      ghost.setAttribute('d', 'M-5.5 0a5.5 3.5 0 1 0 11 0a5.5 3.5 0 1 0-11 0M-5 4 5-4');
+      ghost.setAttribute('role', 'img');
+      ghost.setAttribute('aria-label', t('原谱音符 {note}，当前候选已移除', { note: noteLabel(track, [note.pitch], t) }));
+      svg.append(ghost);
+    }
     const pedalY = height - 9;
     for (const span of pedals) {
       const start = Math.max(span.start, systemStart);
@@ -420,7 +445,7 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
         if (layouts.get(bar) === geometry) layouts.delete(bar);
       }
     };
-  }, [score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, height, first, count, capacity, layouts, root, t]);
+  }, [score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, height, first, count, capacity, layouts, changes, root, t]);
 
   return <div className="staff-render" ref={root}/>;
 }, sameDrawing);
@@ -432,7 +457,7 @@ const StaffSystem = memo(function StaffSystem({ selection, range, pickingNotes, 
   const shell = useRef<HTMLDivElement>(null);
   const [visited, setVisited] = useState(false);
   const shown = visited || forceVisible || !!selection;
-  const { score, tracks, first, count } = drawing;
+  const { score, tracks, first, count, changes } = drawing;
   const [upperTrack, lowerTrack] = tracks;
   const capacity = barTicks(score.meter);
   const height = HEIGHT + (lowerTrack ? STAFF_SPACING : 0) + (systemPedal(tracks, first, count, capacity).length ? PEDAL_SPACE : 0);
@@ -474,7 +499,7 @@ const StaffSystem = memo(function StaffSystem({ selection, range, pickingNotes, 
       marker.classList.toggle('picked', !!pickedKeys?.has(marker.dataset.noteKey!));
     }
   }, [shown, selection, range, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count,
-    dragSource, editable, entryDuration, pickingNotes, pickedKeys, t]);
+    dragSource, editable, entryDuration, pickingNotes, pickedKeys, changes, t]);
 
   useEffect(() => {
     const container = root.current;
@@ -488,7 +513,7 @@ const StaffSystem = memo(function StaffSystem({ selection, range, pickingNotes, 
       element.classList.toggle('bar-playing', playing && element.classList.contains('bar-area'));
       element.classList.toggle('symbol-playing', notePlaying);
     }
-  }, [shown, soundingTick, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count, t]);
+  }, [shown, soundingTick, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count, changes, t]);
 
   return <div className="staff-system" style={{ aspectRatio: WIDTH + ' / ' + height }} ref={shell}>
     {shown && <StaffDrawing {...drawing} root={root}/>}
@@ -498,7 +523,7 @@ const StaffSystem = memo(function StaffSystem({ selection, range, pickingNotes, 
   && a.soundingTick === b.soundingTick && a.preview === b.preview && a.editable === b.editable && a.entryDuration === b.entryDuration
   && a.forceVisible === b.forceVisible && a.pickingNotes === b.pickingNotes && a.pickedKeys === b.pickedKeys);
 
-interface Playhead { group: SVGGElement; line: SVGLineElement }
+interface Playhead { group: SVGGElement; line: SVGLineElement; system?: number }
 
 function createPlayhead(): Playhead {
   const ns = 'http://www.w3.org/2000/svg';
@@ -551,7 +576,23 @@ export default function Staff(props: Props) {
   const wasPlaying = useRef(false);
   const { root, preview, noteBox, ...pointerHandlers } = useStaffInteraction({ ...props, layouts: layouts.current });
   const capacity = barTicks(props.score.meter);
-  const { clock, playing, loading, showPlayhead, zoom, tracks, barsPerSystem } = props;
+  const { clock, playing, loading, showPlayhead, zoom, tracks, barsPerSystem, passageChanges } = props;
+  const changesBySystem = useMemo(() => {
+    const systems = new Map<number, SystemChanges>();
+    if (!passageChanges) return systems;
+    const visible = new Set(tracks.map(track => track.id));
+    for (const kind of ['changed', 'removed'] as const) {
+      for (const note of passageChanges[kind]) {
+        if (!visible.has(note.trackId)) continue;
+        const index = Math.floor(note.bar / barsPerSystem);
+        const marks = systems.get(index) ?? { changed: new Set<string>(), removed: [] };
+        if (kind === 'changed') marks.changed.add(noteAddressKey(note));
+        else marks.removed.push(note);
+        systems.set(index, marks);
+      }
+    }
+    return systems;
+  }, [passageChanges, barsPerSystem, tracks]);
   const picksBySystem = useMemo(() => {
     const systems = new Map<number, Set<string>>();
     for (const note of props.selectedNotes) {
@@ -567,14 +608,14 @@ export default function Staff(props: Props) {
   const playingBar = highlightTick === null ? -1 : Math.floor(highlightTick / capacity);
   const cursorSystem = useSyncExternalStore(clock.subscribe, () => {
     const tick = clock.position();
-    if (!showPlayhead || (!playing && !loading && tick === 0)) return -1;
+    if (!showPlayhead || (!playing && !loading && !passageChanges && tick === 0)) return -1;
     return Math.floor(scoreTickPosition(tick, capacity, tracks[0].measures.length).bar / barsPerSystem);
   });
 
   useEffect(() => {
     function updateCursor() {
       const position = clock.position();
-      if (!showPlayhead || (!playing && !loading && position === 0)) {
+      if (!showPlayhead || (!playing && !loading && !passageChanges && position === 0)) {
         playhead.current?.group.remove();
         wasPlaying.current = false;
         return;
@@ -587,9 +628,10 @@ export default function Staff(props: Props) {
       const top = Math.max(14, upper.topLine - 12);
       const bottom = Math.min(upper.svg.viewBox.baseVal.height - 4, (lower?.bottomLine ?? upper.bottomLine) + 12);
       const cursor = playhead.current ??= createPlayhead();
-      const nextSystem = cursor.group.parentNode !== upper.svg;
-      followPlayhead(upper.svg, x, nextSystem || (playing && !wasPlaying.current), zoom > 100);
-      if (nextSystem) upper.svg.append(cursor.group);
+      const system = Math.floor(bar / barsPerSystem);
+      followPlayhead(upper.svg, x, cursor.system !== system || (playing && !wasPlaying.current), zoom > 100);
+      if (cursor.group.parentNode !== upper.svg) upper.svg.append(cursor.group);
+      cursor.system = system;
       cursor.group.setAttribute('transform', `translate(${x} ${top})`);
       cursor.group.classList.toggle('paused', !playing);
       cursor.line.setAttribute('y2', String(bottom - top));
@@ -597,7 +639,8 @@ export default function Staff(props: Props) {
     }
     updateCursor();
     return clock.subscribe(updateCursor);
-  }, [clock, cursorSystem, playing, loading, showPlayhead, tracks, props.score.key, props.score.meter, props.score.tempoChanges, barsPerSystem, capacity, zoom, t]);
+  }, [clock, cursorSystem, playing, loading, showPlayhead, tracks, props.score.key, props.score.meter, props.score.tempoChanges,
+    barsPerSystem, capacity, zoom, passageChanges, t]);
 
   useEffect(() => () => { playhead.current?.group.remove(); }, []);
 
@@ -613,7 +656,8 @@ export default function Staff(props: Props) {
       const end = first + count;
       const within = (bar: number) => first <= bar && bar < end;
       const range = props.range && props.range.startBar < end && props.range.endBar >= first ? props.range : null;
-      return <StaffSystem key={first} score={props.score} tracks={props.tracks} selection={within(props.selection.bar) ? props.selection : null}
+      return <StaffSystem key={first} score={props.score} tracks={props.tracks} changes={changesBySystem.get(index)}
+        selection={!passageChanges && within(props.selection.bar) ? props.selection : null}
         range={range} editable={props.editable} entryDuration={props.entryDuration} pickingNotes={props.pickingNotes} pickedKeys={picksBySystem.get(index)}
         soundingTick={within(playingBar) ? highlightTick : null} layouts={layouts.current} forceVisible={index === cursorSystem}
         dragSource={preview?.source && within(preview.source.bar) ? preview.source : null}

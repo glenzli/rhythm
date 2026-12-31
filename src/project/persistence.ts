@@ -17,7 +17,8 @@ const defaultIO: PersistenceIO = { recover: saveRecovery, write: writeProjectFil
 
 function sameProject(a: Project, b: Project) {
   return a.score === b.score && a.materials === b.materials && a.conversation === b.conversation
-    && a.codexSession === b.codexSession && a.sourceReferences === b.sourceReferences;
+    && a.codexSession === b.codexSession && a.sourceReferences === b.sourceReferences
+    && a.passages === b.passages && a.barIds === b.barIds;
 }
 
 function reason(error: unknown) { return error instanceof Error ? error.message : String(error); }

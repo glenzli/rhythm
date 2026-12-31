@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { capturePassage, passageScope, passageScopeKey } from '../music/passageVersions';
 import { ProjectPersistence, type SaveStatus } from './persistence';
 import { encodeProject, initialProject, withRecentProject, type Project, type ProjectWorkspace } from './storage';
 
@@ -60,6 +61,28 @@ describe('Rhythm project saving', () => {
       ['First edit', '0'], ['Later edit', '1'],
     ]);
     expect(states.at(-1)).toMatchObject({ phase: 'saved', dirty: false });
+  });
+
+  it('saves a different passage continuation even when the score and conversation are unchanged', async () => {
+    vi.useFakeTimers();
+    const base = initialProject();
+    const barIds = base.score.tracks[0].measures.map((_, bar) => String(bar));
+    const range = { startBar: 0, endBar: 0, trackIds: [base.score.tracks[0].id] };
+    const scope = passageScope(base.score, barIds, range);
+    const original = capturePassage(base.score, range, 'original');
+    const passage = { id: passageScopeKey(scope), scope, versions: [original, { ...original, id: 'later' }], workingId: 'later' };
+    const project = { ...base, barIds, passages: [passage] };
+    const latest = { ...project, passages: [{ ...passage, workingId: original.id }] };
+    const file = { path: '/tmp/test.rhythm', revision: '0' };
+    const recover = vi.fn(async (_workspace: ProjectWorkspace) => {});
+    const write = vi.fn(async (path: string, _project: Project, _expected?: string) => ({ path, revision: '1' }));
+    const saver = new ProjectPersistence(() => {}, { recover, write }, 50);
+    saver.reset({ project, file, dirty: false });
+    await vi.advanceTimersByTimeAsync(0);
+    saver.update(latest);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(write).toHaveBeenCalledExactlyOnceWith(file.path, latest, '0');
+    expect(recover.mock.calls.at(-1)?.[0].project).toBe(latest);
   });
 
   it('keeps an externally changed file intact and allows saving the recovered draft elsewhere', async () => {

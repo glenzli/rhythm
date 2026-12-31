@@ -1,5 +1,5 @@
-import { Layers, Pause, Play } from 'lucide-react';
-import { passageScopeKey, resolvePassage, type PassageScope, type PassageVersion, type PassageVersions as PassageGroup } from '../music/passageVersions';
+import { Layers, MessageCircle, Pause, Play } from 'lucide-react';
+import { passageScopeKey, passageVersionLabel, resolvePassage, type PassageScope, type PassageVersion, type PassageVersions as PassageGroup } from '../music/passageVersions';
 import { rangeLabel, type MeasureRange, type Score } from '../music/score';
 import type { Translate } from '../i18n';
 
@@ -14,7 +14,7 @@ interface Props {
   trialRange?: MeasureRange;
   t: Translate;
   onBrowse: (passageId: string) => void;
-  onStart: (group?: PassageGroup) => void;
+  onStart: (group?: PassageGroup, version?: PassageVersion) => void;
   onStop: () => void;
   onAudition: (group: PassageGroup, version?: PassageVersion) => void;
   onApply: (group: PassageGroup, version: PassageVersion) => void;
@@ -50,7 +50,7 @@ export default function PassageVersions({ score, barIds, groups, viewed, selecte
         {[undefined, ...viewed.versions].map((version, index) => {
           const versionId = version?.id ?? '';
           const playing = playingId === versionId;
-          const title = index === 0 ? t('当前谱') : index === 1 ? t('起始版本') : t('版本 {n}', { n: index - 1 });
+          const title = passageVersionLabel(index - 1, t);
           return <button key={versionId} type="button" className="passage-version-row" aria-label={title} aria-pressed={selection === versionId}
             disabled={!range} onClick={() => onAudition(viewed, version)}>
             {playing ? <Pause size={14}/> : <Play size={14}/>}
@@ -59,6 +59,8 @@ export default function PassageVersions({ score, barIds, groups, viewed, selecte
         })}
       </div>
       <div className="passage-actions">
+        <button type="button" className="secondary-button" disabled={!range || !selected}
+          onClick={() => { if (selected) onStart(viewed, selected); }}><MessageCircle size={14}/> {t('从这版继续聊')}</button>
         <button type="button" className="primary-button" disabled={!range || !selected}
           onClick={() => { if (selected) onApply(viewed, selected); }}>{t('采用此版，替换乐段')}</button>
       </div>

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { Activity, ArrowUp, AtSign, AudioLines, Check, ChevronDown, FileAudio, FileMusic, History, Layers, Loader2, Lock, MessageCircle, Mic,
   Music2, Play, Plus, RefreshCw, Square, SquareDashed, Target, X } from 'lucide-react';
 import { applyProposal, barCount, barTicks, getTrack, id, noteVoice, rangeLabel, trackLabel, type MeasureRange, type Score, type Selection, type ScoreProposal } from '../music/score';
 import { proposalBarSpan, type BarSpan } from '../music/playbackPlan';
 import { remainingProposal, reviewProposal, validateProposalRevision } from '../music/proposalReview';
 import { applyNoteEdits, isNoteProposal, noteSpan, selectedNoteAt, validateNoteScope, type NoteAddress, type NoteProposal, type NoteScope } from '../music/noteEdits';
-import { capturePassage, passageScopeKey, replacePassage, resolvePassage, samePassage,
-  type PassageScope, type PassageVersion, type PassageVersions } from '../music/passageVersions';
+import { capturePassage, passageScopeKey, passageVersionLabel, replacePassage, resolvePassage, samePassage,
+  type PassageTrial, type PassageVersion, type PassageVersions } from '../music/passageVersions';
 import { sourceAlignment, sourceReferenceFor } from '../music/sourceAlignment';
 import { newCodexSession, type Material } from '../project/storage';
 import type { CaptureStatus } from '../project/useMicrophoneCapture';
@@ -58,11 +58,11 @@ interface Props {
   onNoteAudition: (variant: ProposalAudition['variant'], turn: ChatTurn, editIds?: number[]) => void;
   activeNoteAudition: ProposalAudition | null;
   onNoteReviewSelection: (turn: ChatTurn, editIds?: number[]) => void;
-  trialScope?: PassageScope;
+  passageTrial?: PassageTrial;
   trialRange?: MeasureRange;
   barIds: string[];
   passages: PassageVersions[];
-  onSavePassage: (scope: PassageScope, before: PassageVersion, after: PassageVersion) => void;
+  onSavePassage: (trial: PassageTrial, before: PassageVersion, after: PassageVersion) => void;
   onStopPassageTrial: () => void;
   onViewPassage: (selection: { passageId: string; versionId: string }) => void;
   passagePanel: ReactNode;
@@ -87,7 +87,7 @@ interface TurnFocus {
   wholeScore: boolean;
   revisionId: string | null;
   noteScope?: NoteScope;
-  passage?: PassageScope;
+  passageTrial?: PassageTrial;
 }
 
 interface Outgoing {
@@ -132,7 +132,8 @@ function sourceWindows(score: Score, scope: NoteScope, references: SourceReferen
 export default function CodexDock(props: Props) {
   const { language, t, codex, humKey, proposalMode, setProposalMode } = usePreferences();
   const { score, selection, range, pickingNotes, notes, materials, attached, turns, setTurns, session, sourceReferences,
-    trialScope, trialRange, passages, barIds } = props;
+    passageTrial, trialRange, passages, barIds } = props;
+  const trialScope = passageTrial?.scope;
   const [tab, setTab] = useState<Tab>('history');
   const [draft, setDraft] = useState('');
   const [scope, setScope] = useState<'selection' | 'score'>('selection');
@@ -153,6 +154,9 @@ export default function CodexDock(props: Props) {
   const [activeTools, setActiveTools] = useState<CodexToolActivity[]>([]);
   const [applyError, setApplyError] = useState('');
   const pending = useRef<ActiveTurn | null>(null);
+  // Queued inputs keep the continuation they were sent from, even while a different version becomes active.
+  const passageHeads = useRef(new WeakMap<PassageTrial, string>());
+  const voicePassageFocus = useRef<TurnFocus | undefined>(undefined);
   const forwardingInput = useRef<string | null>(null);
   const mounted = useRef(false);
   const lookup = useRef(0);
@@ -201,10 +205,20 @@ export default function CodexDock(props: Props) {
   }) : t('没有可修订的小节');
   const selectionTarget = editRange ? rangeLabel(score, editRange, t)
     : trackLabel(getTrack(score, selection.trackId), t) + ' · ' + t('第 {n} 小节', { n: selection.bar + 1 });
-  const target = trialScope ? trialRange ? t('试版本 · {range}', { range: rangeLabel(score, trialRange, t) }) : t('试写乐段的位置已变化。')
+  const trialGroup = trialScope && passages.find(group => group.id === passageScopeKey(trialScope));
+  const passageTarget = (range: MeasureRange, group?: PassageVersions, versionId?: string) => t('试版本 · {version} · {range}', {
+    version: passageVersionLabel(group?.versions.findIndex(version => version.id === versionId) ?? -1, t),
+    range: rangeLabel(score, range, t),
+  });
+  const target = trialScope ? trialRange ? passageTarget(trialRange, trialGroup, trialGroup?.workingId) : t('试写乐段的位置已变化。')
     : pickingNotes ? t('已圈选 {n} 个音符', { n: notes.length })
     : activeRevisionId ? revisionTarget : wholeScore ? t('整份乐谱') : selectionTarget;
-  const focus: TurnFocus = { label: target, selection, range: editRange, wholeScore, revisionId: activeRevisionId, noteScope, passage: trialScope };
+  const focus: TurnFocus = { label: target, selection, range: editRange, wholeScore, revisionId: activeRevisionId, noteScope, passageTrial };
+  const appendingToTurn = !!requestId && (!passageTrial || passageTrial === pending.current?.focus.passageTrial);
+  useLayoutEffect(() => { voicePassageFocus.current = passageTrial ? focus : undefined; });
+  useEffect(() => {
+    if (passageTrial?.initialVersionId) composerInput.current?.focus({ preventScroll: true });
+  }, [passageTrial]);
   const needsSelection = trialScope ? !trialRange : pickingNotes && !noteScope;
   const runningTool = activeTools.find(activity => activity.status === 'running');
   const connect = useCallback(async () => {
@@ -287,8 +301,9 @@ export default function CodexDock(props: Props) {
     const captureFocus = noteScope || trialScope ? focus : pending.current?.focus ?? focus;
     props.onContinuousVoice(material => {
       if (!mounted.current) return;
-      const message = captureFocus.noteScope ? notesPrompt : t('按录音里的要求继续。如果只有哼唱，请整理成可编辑的旋律。');
-      const input = { id: id(), typed: '', message, recording: material, focus: captureFocus };
+      const phraseFocus = voicePassageFocus.current ?? captureFocus;
+      const message = phraseFocus.noteScope ? notesPrompt : t('按录音里的要求继续。如果只有哼唱，请整理成可编辑的旋律。');
+      const input = { id: id(), typed: '', message, recording: material, focus: phraseFocus };
       setOutbox(previous => [...previous, input]);
     });
   }
@@ -304,10 +319,12 @@ export default function CodexDock(props: Props) {
     if (!currentModel) return;
     const { id: turnId, typed, message, recording } = input;
     const chosen = input.focus ?? focus;
-    const passage = chosen.passage;
+    const trial = chosen.passageTrial;
+    const passage = trial?.scope;
     const passageId = passage && passageScopeKey(passage);
     const savedPassage = passages.find(group => group.id === passageId);
-    const workingVersion = savedPassage?.versions.find(version => version.id === savedPassage.workingId);
+    const baseId = trial && (passageHeads.current.get(trial) ?? trial.initialVersionId);
+    const workingVersion = savedPassage?.versions.find(version => version.id === baseId);
     const editRange = passage ? resolvePassage(score, barIds, passage) : chosen.range;
     const notes = chosen.noteScope;
     const referenceId = notes?.referenceMaterialId;
@@ -324,6 +341,7 @@ export default function CodexDock(props: Props) {
       setOutbox(previous => [input, ...previous]);
       return;
     }
+    const targetLabel = trial && editRange ? passageTarget(editRange, savedPassage, baseId) : chosen.label;
     const revisionTurn = chosen.revisionId && (turns.find(turn => turn.id === input.afterTurn && turn.proposal)
       ?? turns.find(turn => turn.id === chosen.revisionId));
     let revisionDraft: ScoreProposal | undefined;
@@ -360,7 +378,7 @@ export default function CodexDock(props: Props) {
       additions: [], recordings: new Map(), transcripts: new Map() };
     if (recording) active.recordings.set(recording.id, recording);
     const initialRecordings = recording ? [recording.id] : recordingIds(referenceId);
-    setTurns(previous => [...previous.slice(-99), { id: turnId, user: active.firstMessage, target: chosen.label, range: editRange }]);
+    setTurns(previous => [...previous.slice(-99), { id: turnId, user: active.firstMessage, target: targetLabel, range: editRange }]);
     pending.current = active;
     setRequestId(turnId);
     setPhase('正在准备会话');
@@ -434,17 +452,18 @@ export default function CodexDock(props: Props) {
       if (spoken) active.firstMessage = [typed, spoken].filter(Boolean).join('\n');
       if (!recording && recordingDraft && !error) props.onRecordingUsed(recordingDraft.id);
       let passageVersion: ChatTurn['passageVersion'];
-      if (passage && passageId && editRange && passageAfter && !error) {
+      if (trial && passageId && editRange && passageAfter && !error) {
         const after = capturePassage(passageAfter, editRange, turnId, turnText(active));
         if (!samePassage(capturePassage(draftScore, editRange, turnId), after)) {
           const original = capturePassage(score, editRange, `initial:${turnId}`);
           const match = savedPassage?.versions.find(version => samePassage(version, after));
-          props.onSavePassage(passage, original, after);
           passageVersion = { passageId, versionId: match?.id ?? after.id };
+          passageHeads.current.set(trial, passageVersion.versionId);
+          props.onSavePassage(trial, original, after);
         }
       }
       const trace = response.tools ?? toolTrace.current;
-      const result: ChatTurn = { id: turnId, user: turnText(active), target: chosen.label, range: editRange,
+      const result: ChatTurn = { id: turnId, user: turnText(active), target: targetLabel, range: editRange,
         reply: response.reply, error, proposal, noteProposal, passageVersion, base: proposal || noteProposal ? snapshot : undefined,
         tools: trace, sessionState: response.sessionState };
       const acceptance = automaticRevision !== undefined && !error && (proposal || noteProposal)
@@ -479,8 +498,8 @@ export default function CodexDock(props: Props) {
       return;
     }
     if (input.afterTurn === active.id || forwardingInput.current) return;
-    const passage = input.focus?.passage;
-    if (passage && (!active.focus.passage || passageScopeKey(passage) !== passageScopeKey(active.focus.passage))
+    const trial = input.focus?.passageTrial;
+    if (trial && trial !== active.focus.passageTrial
       || input.focus?.noteScope && JSON.stringify(input.focus.noteScope) !== JSON.stringify(active.focus.noteScope)) {
       setOutbox(previous => previous.map(item => item.id === input.id ? { ...item, afterTurn: active.id } : item));
       return;
@@ -723,7 +742,7 @@ export default function CodexDock(props: Props) {
           </>}
           {proposalModePicker}
         </div>}
-        <textarea ref={composerInput} value={draft} onChange={event => setDraft(event.target.value)} placeholder={requestId
+        <textarea ref={composerInput} value={draft} onChange={event => setDraft(event.target.value)} placeholder={appendingToTurn
           ? t('补充正在进行的修改…') : recordingPrompt || t(pickingNotes ? '告诉 Codex 要怎么校正这些音符…' : '让 Codex 帮你识谱或修改乐谱…')}
           aria-label={t('Codex 消息')} rows={3} onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -767,7 +786,7 @@ export default function CodexDock(props: Props) {
             onClick={stopTurn}><Square size={14} fill="currentColor"/></button>}
           <button type="submit" className="send-button" disabled={!connected || needsSelection || (!!props.capture && !continuousVoice)
             || !(draft.trim() || (!requestId && recordingPrompt)) || (!requestId && !!activeRevisionId && !revisionDraft)}
-            aria-label={t(requestId ? '追加要求' : '发送给 Codex')}><ArrowUp size={20}/></button>
+            aria-label={t(appendingToTurn ? '追加要求' : '发送给 Codex')}><ArrowUp size={20}/></button>
         </div>
       </form>
       <div className="context-footer">{quantity(language, barCount(score), '小节', 'measure')} · {quantity(language, score.tracks.length, '音轨', 'track')}</div>
