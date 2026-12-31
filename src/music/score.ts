@@ -665,16 +665,35 @@ export function clearMeasureRange(score: Score, range: MeasureRange): Score {
 
 export function transposeMeasureRange(score: Score, range: MeasureRange, amount: number): Score {
   if (!amount) return score;
-  return validateScore({ ...score, tracks: score.tracks.map(track => {
+  return mapPitchedMeasures(score, range, pitch => pitch + amount);
+}
+
+export class PitchTransformError extends Error {
+  constructor(readonly kind: 'range' | 'unison', readonly track: Track, readonly bar: number, readonly pitch: number) {
+    super(kind === 'range' ? '音高超出音轨支持范围' : '变调后和弦中有重复音高');
+  }
+}
+
+export function mapPitchedMeasures(score: Score, range: MeasureRange, mapPitch: (pitch: number) => number): Score {
+  const tracks = score.tracks.map(track => {
     if (!range.trackIds.includes(track.id) || track.instrument === 'drums') return track;
     const measures = track.measures.map((events, bar) => {
       if (bar === range.startBar || bar === range.endBar + 1) events = detachBarStart(score, track, bar);
       if (bar < range.startBar || bar > range.endBar || !events.length) return events;
-      return events.map(event => withTies({ ...event, pitches: event.pitches.map(pitch => pitch + amount) },
-        event.tieFromPrevious?.map(pitch => pitch + amount)));
+      const shifted = events.map(event => {
+        const pitches = event.pitches.map(mapPitch);
+        if (pitches.every((pitch, index) => pitch === event.pitches[index])) return event;
+        const outside = pitches.find(pitch => !pitchAllowed(track.instrument, pitch));
+        if (outside !== undefined) throw new PitchTransformError('range', track, bar, outside);
+        const duplicate = pitches.find((pitch, index) => pitches.indexOf(pitch) < index);
+        if (duplicate !== undefined) throw new PitchTransformError('unison', track, bar, duplicate);
+        return withTies({ ...event, pitches }, event.tieFromPrevious?.map(mapPitch));
+      });
+      return shifted.some((event, index) => event !== events[index]) ? shifted : events;
     });
-    return { ...track, measures };
-  }) });
+    return measures.some((events, bar) => events !== track.measures[bar]) ? { ...track, measures } : track;
+  });
+  return tracks.some((track, index) => track !== score.tracks[index]) ? validateScore({ ...score, tracks }) : score;
 }
 export function moveEvent(score: Score, source: Selection, destination: Selection, pitches: number[]): Score {
   const note = eventAt(score, source);

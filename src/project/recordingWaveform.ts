@@ -4,13 +4,17 @@ export interface RecordingWaveform { duration: number; peaks?: Float32Array }
 
 const analyses = new WeakMap<Material, Promise<RecordingWaveform>>();
 
+export function decodeRecording(dataUrl: string, sampleRate: number) {
+  const binary = atob(dataUrl.slice(dataUrl.indexOf(',') + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return new OfflineAudioContext(1, 1, sampleRate).decodeAudioData(bytes.buffer);
+}
+
 async function measureRecording(material: Material): Promise<RecordingWaveform> {
   // Decode at a speech-rate sample rate for drawing only. Playback uses the original file.
   try {
-    const binary = atob(material.dataUrl.slice(material.dataUrl.indexOf(',') + 1));
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-    const decoded = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(bytes.buffer);
+    const decoded = await decodeRecording(material.dataUrl, 8000);
     const peakCount = Math.max(1, Math.min(120_000, Math.ceil(decoded.duration * 100), decoded.length));
     const peaks = new Float32Array(peakCount);
     const step = decoded.length / peakCount;

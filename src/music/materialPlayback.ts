@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { OUTPUT_SETTLE_MS } from './audioOutput';
+import { audioContext, isCurrentAudioContext, OUTPUT_SETTLE_MS } from './audioOutput';
+import { playbackStart, playbackTick } from './playbackPlan';
+import { decodeRecording } from '../project/recordingWaveform';
 
 interface PreviewSession {
   id: string;
   dataUrl: string;
   position: number;
   audio?: HTMLAudioElement;
+  buffered?: { position: () => number; release: () => void };
+  generation?: number;
+  mediaFallback?: boolean;
   restartTimer?: ReturnType<typeof setTimeout>;
   frame?: number;
   clip?: MaterialClip;
@@ -16,18 +21,26 @@ export interface MaterialClip {
   end: number;
   from: number;
   loop: boolean;
+  precise?: boolean;
   onPosition: (seconds: number) => void;
 }
 
+function previewPosition(session: PreviewSession) {
+  if (session.buffered) return session.buffered.position();
+  const audio = session.audio;
+  return audio && !audio.seeking && audio.readyState >= HTMLMediaElement.HAVE_METADATA ? audio.currentTime : session.position;
+}
+
 function releasePreview(session: PreviewSession, preservePosition = false) {
+  if (preservePosition) session.position = previewPosition(session);
+  session.generation = (session.generation ?? 0) + 1;
   if (session.frame !== undefined) cancelAnimationFrame(session.frame);
   session.frame = undefined;
+  session.buffered?.release();
+  session.buffered = undefined;
   const audio = session.audio;
   session.audio = undefined;
   if (!audio) return;
-  if (preservePosition && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
-    session.position = audio.currentTime;
-  }
   audio.onended = null;
   audio.onerror = null;
   audio.ontimeupdate = null;
@@ -38,6 +51,7 @@ function releasePreview(session: PreviewSession, preservePosition = false) {
 
 export function useMaterialPlayback(onError: (message: string) => void) {
   const active = useRef<PreviewSession | null>(null);
+  const decoded = useRef<{ dataUrl: string; buffer: Promise<AudioBuffer> } | undefined>(undefined);
   const [playing, setPlaying] = useState<string | null>(null);
 
   const stop = useCallback(() => {
@@ -50,7 +64,7 @@ export function useMaterialPlayback(onError: (message: string) => void) {
     setPlaying(null);
   }, []);
 
-  const start = useCallback((session: PreviewSession) => {
+  const startMedia = useCallback((session: PreviewSession) => {
     if (active.current !== session) return;
     const audio = new Audio(session.dataUrl);
     session.audio = audio;
@@ -67,6 +81,7 @@ export function useMaterialPlayback(onError: (message: string) => void) {
       if (audio.currentTime >= end || audio.ended) {
         if (clip.loop && end > clip.start) {
           try { audio.currentTime = clip.start; } catch (error) { fail(error); return; }
+          session.position = clip.start;
           clip.onPosition(clip.start);
           if (audio.paused) void audio.play().catch(fail);
         } else {
@@ -75,16 +90,18 @@ export function useMaterialPlayback(onError: (message: string) => void) {
         }
         return;
       }
-      clip.onPosition(Math.max(clip.start, audio.currentTime));
+      session.position = Math.max(clip.start, audio.currentTime);
+      clip.onPosition(session.position);
     }
     audio.onended = () => { if (isCurrent()) { if (clip) updatePosition(); else stop(); } };
     audio.onerror = () => fail(audio.error?.message || '无法读取音频');
-    if (session.position > 0) {
-      const seek = () => {
-        if (!isCurrent()) return;
-        const position = Number.isFinite(audio.duration) ? Math.min(session.position, audio.duration) : session.position;
-        try { audio.currentTime = position; } catch (error) { fail(error); }
-      };
+    const play = () => { if (isCurrent()) void audio.play().catch(fail); };
+    const seek = () => {
+      if (!isCurrent()) return;
+      const position = Number.isFinite(audio.duration) ? Math.min(session.position, audio.duration) : session.position;
+      try { audio.currentTime = position; } catch (error) { fail(error); }
+    };
+    if (session.position > 0 && !clip?.precise) {
       if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) seek();
       else audio.addEventListener('loadedmetadata', seek, { once: true });
     }
@@ -96,8 +113,70 @@ export function useMaterialPlayback(onError: (message: string) => void) {
       };
       session.frame = requestAnimationFrame(tick);
     }
-    void audio.play().catch(fail);
+    if (clip?.precise && session.position > 0) {
+      const startAtPosition = () => {
+        seek();
+        if (audio.seeking) audio.addEventListener('seeked', play, { once: true });
+        else play();
+      };
+      if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) startAtPosition();
+      else audio.addEventListener('loadedmetadata', startAtPosition, { once: true });
+    } else play();
   }, [onError, stop]);
+
+  const start = useCallback(async (session: PreviewSession) => {
+    if (active.current !== session) return;
+    const clip = session.clip;
+    if (!clip?.precise || session.mediaFallback) { startMedia(session); return; }
+
+    const generation = (session.generation ?? 0) + 1;
+    session.generation = generation;
+    const isCurrent = () => active.current === session && session.generation === generation;
+    try {
+      if (decoded.current?.dataUrl !== session.dataUrl) {
+        decoded.current = { dataUrl: session.dataUrl, buffer: Promise.resolve().then(() => decodeRecording(session.dataUrl, 48000)) };
+      }
+      const [initialContext, buffer] = await Promise.all([audioContext(), decoded.current.buffer]);
+      if (!isCurrent()) return;
+      const context = isCurrentAudioContext(initialContext) ? initialContext : await audioContext();
+      if (!isCurrent()) return;
+      const bounds = { start: clip.start, end: Math.min(clip.end, buffer.duration) };
+      if (bounds.end <= bounds.start) throw new Error('无法读取录音时长');
+      const from = playbackStart(bounds, session.position);
+      const looping = clip.loop;
+      const node = context.createBufferSource();
+      node.buffer = buffer;
+      node.loop = looping;
+      node.loopStart = bounds.start;
+      node.loopEnd = bounds.end;
+      node.connect(context.destination);
+      const at = context.currentTime;
+      const position = () => playbackTick(bounds, from, context.currentTime - at, looping);
+      session.buffered = { position, release: () => {
+        node.onended = null;
+        try { node.stop(); } catch { /* A source can fail before start. */ }
+        node.disconnect();
+      } };
+      node.onended = () => {
+        if (!isCurrent()) return;
+        clip.onPosition(bounds.end);
+        stop();
+      };
+      if (looping) node.start(at, from);
+      else node.start(at, from, bounds.end - from);
+      function frame() {
+        if (!isCurrent()) return;
+        clip!.onPosition(position());
+        session.frame = requestAnimationFrame(frame);
+      }
+      frame();
+    } catch {
+      if (!isCurrent()) return;
+      releasePreview(session);
+      session.mediaFallback = true;
+      startMedia(session);
+    }
+  }, [startMedia, stop]);
 
   const play = useCallback((material: { id: string; dataUrl: string }) => {
     if (active.current?.id === material.id) { stop(); return; }
@@ -124,12 +203,19 @@ export function useMaterialPlayback(onError: (message: string) => void) {
     if (!session || !clip) return;
     const position = Math.max(clip.start, Math.min(clip.end - .001, seconds));
     session.position = position;
+    if (session.buffered) { releasePreview(session); void start(session); return; }
     if (session.audio && session.audio.readyState >= HTMLMediaElement.HAVE_METADATA) session.audio.currentTime = position;
-  }, []);
+  }, [start]);
 
   const setClipLoop = useCallback((loop: boolean) => {
-    if (active.current?.clip) active.current.clip.loop = loop;
-  }, []);
+    const session = active.current;
+    if (!session?.clip || session.clip.loop === loop) return;
+    session.clip.loop = loop;
+    if (session.buffered) { releasePreview(session, true); void start(session); }
+  }, [start]);
+
+  const clipPosition = useCallback(() => active.current?.clip ? previewPosition(active.current) : undefined, []);
+  const clearDecoded = useCallback(() => { decoded.current = undefined; }, []);
 
   const outputChanged = useCallback(() => {
     const session = active.current;
@@ -140,5 +226,5 @@ export function useMaterialPlayback(onError: (message: string) => void) {
   }, [start]);
 
   useEffect(() => stop, [stop]);
-  return { playing, play, playClip, seekClip, setClipLoop, stop, outputChanged };
+  return { playing, play, playClip, clipPosition, seekClip, setClipLoop, clearDecoded, stop, outputChanged };
 }

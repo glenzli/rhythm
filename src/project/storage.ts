@@ -5,6 +5,8 @@ import type { ChatTurn, CodexSession, SourceReference } from '../codex/client';
 import { importMusicXml } from '../music/import';
 import { importMidi, isMidiFile, MAX_MIDI_BYTES } from '../music/midiImport';
 import { validSourceAnchors } from '../music/sourceAlignment';
+import { isNoteProposal } from '../music/noteEdits';
+import { validatePassageVersions, type PassageVersions } from '../music/passageVersions';
 import { translator, type Translate } from '../i18n';
 
 const originalLabels = translator('zh-CN');
@@ -15,6 +17,8 @@ export interface Material {
   mime: string;
   size: number;
   dataUrl: string;
+  mixedSource?: true;
+  recordingSource?: { materialId: string; startMs: number; endMs: number };
 }
 export interface Project {
   version: 1;
@@ -23,6 +27,8 @@ export interface Project {
   conversation?: ChatTurn[];
   codexSession?: CodexSession;
   sourceReferences?: SourceReference[];
+  barIds?: string[];
+  passages?: PassageVersions[];
 }
 export interface ProjectFile { path: string; revision: string }
 export interface ProjectWorkspace { project: Project; file: ProjectFile | null; dirty: boolean; notice?: string }
@@ -50,6 +56,11 @@ export function validateProject(value: unknown): Project {
     || (turn.reply !== undefined && typeof turn.reply !== 'string')
     || (turn.error !== undefined && typeof turn.error !== 'string')
     || (turn.base !== undefined && typeof turn.base !== 'string')
+    || (turn.acceptedAutomatically !== undefined && (turn.acceptedAutomatically !== true || turn.status !== 'applied'))
+    || (turn.reviewNotice !== undefined && typeof turn.reviewNotice !== 'string')
+    || (turn.noteProposal !== undefined && (!turn.base || !isNoteProposal(turn.noteProposal)))
+    || (turn.passageVersion !== undefined && (!turn.passageVersion || typeof turn.passageVersion.passageId !== 'string'
+      || typeof turn.passageVersion.versionId !== 'string'))
     || (turn.tools !== undefined && (!Array.isArray(turn.tools) || turn.tools.some(activity =>
       !activity || typeof activity.toolId !== 'string' || typeof activity.tool !== 'string' || typeof activity.label !== 'string'
       || !['running', 'completed', 'failed'].includes(activity.status)
@@ -68,7 +79,9 @@ export function validateProject(value: unknown): Project {
     && Number.isFinite(reference.sourceEndSeconds) && reference.sourceEndSeconds > reference.sourceStartSeconds
     && Number.isFinite(reference.bpm) && reference.bpm > 0 && meters.includes(reference.meter)
     && validSourceAnchors(reference)).slice(-256) : [];
-  return { version: 1, score: validateScore(project.score), materials: project.materials, codexSession, sourceReferences,
+  const score = validateScore(project.score);
+  const versions = project.passages === undefined ? undefined : validatePassageVersions(project.passages, project.barIds, score);
+  return { version: 1, score, materials: project.materials, codexSession, sourceReferences, ...versions,
     conversation: conversation.map(turn => turn.reply || turn.error ? turn : { ...turn, error: '此轮会话在关闭项目时未完成' }) };
 }
 function database(): Promise<IDBDatabase> {

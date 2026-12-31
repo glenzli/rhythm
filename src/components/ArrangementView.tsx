@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, type KeyboardEvent, type MouseEvent } from 'react';
-import { ArrowRightToLine, ClipboardPaste, Copy, MoveHorizontal, Repeat2 } from 'lucide-react';
+import { ArrowDownUp, ArrowRightToLine, ClipboardPaste, Copy, MoveHorizontal, Repeat2 } from 'lucide-react';
 import { barCount, inMeasureRange, trackLabel, type MeasureRange, type Score, type Selection } from '../music/score';
 import type { Translate } from '../i18n';
 
@@ -50,6 +50,7 @@ interface Props extends GridProps {
   onCopy: () => void;
   onPaste: () => void;
   onRepeat: () => void;
+  onTranspose: () => void;
   onToggleMove: () => void;
   onMoveToEnd: () => void;
   onSelect: (bar: number, row: number | undefined, extend: boolean) => void;
@@ -61,7 +62,7 @@ function cellFor(target: EventTarget | null) {
 }
 
 export default function ArrangementView({
-  hasClipboard, canMove, moving, onCopy, onPaste, onRepeat, onToggleMove, onMoveToEnd, onSelect, onOpenStaff, ...grid
+  hasClipboard, canMove, moving, onCopy, onPaste, onRepeat, onTranspose, onToggleMove, onMoveToEnd, onSelect, onOpenStaff, ...grid
 }: Props) {
   const { score, range, t } = grid;
   const fullSection = range?.trackIds.length === score.tracks.length;
@@ -113,6 +114,7 @@ export default function ArrangementView({
       {moving && fullSection && <button className="text-button" onClick={onMoveToEnd}>
         <ArrowRightToLine size={15}/> {t('移到谱尾')}
       </button>}
+      <button type="button" className="text-button" onClick={onTranspose}><ArrowDownUp size={15}/> {t('移调')}</button>
       <span className="arrangement-hint" role="status">{moving
         ? t(fullSection ? '点击目标小节，在它前面插入选段' : '点击目标小节，将选段移到同音轨的空白处')
         : t('Shift 点击扩展选区，点击小节号选择全部音轨')}</span>

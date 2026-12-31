@@ -7,7 +7,8 @@ use std::{io::Write, path::Path};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DATA_URL_BYTES: usize = 46 * 1024 * 1024;
-const MAX_ATTACHMENTS: usize = 20;
+// Twenty saved materials and one transient recording that starts a voice turn.
+const MAX_ATTACHMENTS: usize = 21;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

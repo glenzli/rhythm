@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { blankScore, type Instrument, type ScoreProposal } from './score';
-import { PlaybackPlan, playbackTick, playbackWindow, proposalBarSpan } from './playbackPlan';
+import { PlaybackPlan, playbackStart, playbackTick, playbackWindow, proposalBarSpan } from './playbackPlan';
 import { tempoTimeline } from './tempo';
 
 function sample(tick: number, duration = 120, instrument: Instrument = 'piano') {
@@ -11,6 +11,13 @@ describe('playback windows and scheduling', () => {
   it('uses absolute score ticks and clamps a passage to the available bars', () => {
     expect(playbackWindow(blankScore(), { startBar: 1, endBar: 8 })).toEqual({ start: 1920, end: 7680 });
     expect(playbackWindow(blankScore())).toEqual({ start: 0, end: 7680 });
+  });
+
+  it('preserves a fractional position when switching playback inside a note loop', () => {
+    const window = { start: 1080, end: 1800 };
+    expect(playbackStart(window, 1371.5)).toBe(1371.5);
+    expect(playbackStart(window, 1800)).toBe(1080);
+    expect(playbackStart(window, 1079)).toBe(1080);
   });
 
   it('schedules only the lookahead, resumes sustaining notes and clips the selection end', () => {

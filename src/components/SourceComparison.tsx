@@ -3,18 +3,20 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalSt
 import type { SourceReference } from '../codex/client';
 import type { Translate } from '../i18n';
 import type { PlaybackPosition } from '../music/playback';
-import { playbackWindow, type BarSpan } from '../music/playbackPlan';
+import type { BarSpan, PlaybackWindow } from '../music/playbackPlan';
 import { barCount, barTicks, type Score } from '../music/score';
 import { estimateSourceReference, moveSourceAnchor, sourceAlignment, sourceAnchors, sourceReferenceFor, toggleSourceAnchor } from '../music/sourceAlignment';
 import { recordingWaveform, type RecordingWaveform } from '../project/recordingWaveform';
 import type { Material } from '../project/storage';
 
 export type ComparisonVariant = 'source' | 'score' | 'proposal';
-export interface ComparisonTarget { span: BarSpan; material: Material; reference: SourceReference }
+export interface ComparisonSource { material: Material; reference: SourceReference }
 interface Props {
   score: Score; span: BarSpan; selectedBar: number; materials: Material[]; references: SourceReference[];
+  bounds: PlaybackWindow; noteSelection: boolean;
+  initialMaterialId?: string;
   clock: PlaybackPosition; active: ComparisonVariant | null; proposalAvailable: boolean; t: Translate;
-  onPlay: (variant: ComparisonVariant, target: ComparisonTarget) => void;
+  onPlay: (variant: ComparisonVariant, source?: ComparisonSource) => void;
   onSeek: (tick: number) => void;
   onStop: () => void;
   onAlign: (reference: SourceReference) => void;
@@ -32,6 +34,19 @@ const clamp = (value: number, low: number, high: number) => Math.max(low, Math.m
 function spanLabel(span: BarSpan, t: Translate) {
   return span.startBar === span.endBar ? t('第 {n} 小节', { n: span.startBar + 1 })
     : t('第 {start}–{end} 小节', { start: span.startBar + 1, end: span.endBar + 1 });
+}
+
+function beatSpanLabel(score: Score, { start, end }: PlaybackWindow, t: Translate) {
+  const capacity = barTicks(score.meter);
+  const beatTicks = capacity / Number(score.meter.split('/')[0]);
+  const firstBar = Math.floor(start / capacity);
+  if (end % capacity === 0) return t('第 {first} 小节 {start} 拍至第 {last} 小节末', {
+    first: firstBar + 1, start: 1 + start % capacity / beatTicks, last: end / capacity,
+  });
+  const lastBar = Math.floor(end / capacity);
+  const beat = (tick: number) => 1 + tick % capacity / beatTicks;
+  return firstBar === lastBar ? t('第 {bar} 小节 · {start}–{end} 拍', { bar: firstBar + 1, start: beat(start), end: beat(end) })
+    : t('第 {first} 小节 {start} 拍至第 {last} 小节 {end} 拍', { first: firstBar + 1, last: lastBar + 1, start: beat(start), end: beat(end) });
 }
 
 function wavePath(peaks: Float32Array, duration: number, start: number, end: number) {
@@ -74,8 +89,8 @@ function WaveCursor({ clock, map, start, end, clipStart, clipEnd, seek, t }: {
 }
 
 export default function SourceComparison(props: Props) {
-  const { score, span, selectedBar, materials, references, clock, active, proposalAvailable, t } = props;
-  const [chosenId, setChosenId] = useState<string>();
+  const { score, span, bounds, noteSelection, selectedBar, materials, references, clock, active, proposalAvailable, t } = props;
+  const [chosenId, setChosenId] = useState(props.initialMaterialId);
   const [overview, setOverview] = useState(false);
   const [loaded, setLoaded] = useState<{ material: Material; wave?: RecordingWaveform }>();
   const [scratch, setScratch] = useState<{ base: SourceReference; value: SourceReference }>();
@@ -105,23 +120,37 @@ export default function SourceComparison(props: Props) {
   const base = useMemo(() => !material || !duration ? undefined
     : existing ?? estimateSourceReference(score, material.id, span, duration),
   [material, duration, existing, score, span.startBar, span.endBar]);
-  const stopOnAlignmentChange = useEffectEvent(() => props.onStop());
+  const stopOnAlignmentChange = useEffectEvent(() => { if (props.active === 'source') props.onStop(); });
   useEffect(() => { stopOnAlignmentChange(); }, [base]);
   const reference = base && scratch?.base === base ? scratch.value : base;
   const anchors = reference ? sourceAnchors(reference) : [];
   const map = reference ? sourceAlignment(score, reference) : undefined;
-  const bounds = playbackWindow(score, span);
   const clipStart = map?.secondsAt(bounds.start) ?? 0;
   const clipEnd = map?.secondsAt(bounds.end) ?? 0;
-  const padding = base ? Math.max(.5, (base.sourceEndSeconds - base.sourceStartSeconds) * .18) : 0;
-  const viewStart = overview ? 0 : Math.max(0, (base?.sourceStartSeconds ?? 0) - padding);
-  const viewEnd = overview ? duration : Math.min(duration, (base?.sourceEndSeconds ?? 0) + padding);
+  const viewClipStart = noteSelection ? clipStart : base?.sourceStartSeconds ?? 0;
+  const viewClipEnd = noteSelection ? clipEnd : base?.sourceEndSeconds ?? 0;
+  const padding = Math.max(noteSelection ? .18 : .5, (viewClipEnd - viewClipStart) * .18);
+  const viewStart = overview ? 0 : Math.max(0, viewClipStart - padding);
+  const viewEnd = overview ? duration : Math.min(duration, viewClipEnd + padding);
   const waveform = useMemo(() => wave?.peaks && viewEnd > viewStart
     ? wavePath(wave.peaks, wave.duration, viewStart, viewEnd) : '', [wave, viewStart, viewEnd]);
   const selectedOffset = base ? selectedBar - base.startBar : 0;
   const interiorBar = base && selectedOffset > 0 && selectedOffset < base.barCount;
   const anchored = anchors.some(anchor => anchor.barOffset === selectedOffset);
   const ready = Boolean(map && reference && material && clipEnd > clipStart && viewEnd > viewStart);
+  const source = ready && material && reference ? { material, reference } : undefined;
+  const players = <div className="source-review-players" aria-label={t('对照试听来源')}>
+    {variants.map(({ kind, label }) => {
+      const playing = active === kind;
+      const disabled = kind === 'source' ? !source : kind === 'proposal' && !proposalAvailable;
+      const text = noteSelection && kind !== 'source' ? t(kind === 'score' ? '修改前' : '修改后') : t(label);
+      return <button key={kind} type="button" className="text-button compact" aria-pressed={playing}
+        disabled={disabled} title={kind === 'proposal' && disabled ? t('此段暂无可试听的提案') : undefined}
+        onClick={() => props.onPlay(kind, source)}>
+        {playing ? <Pause size={12} aria-hidden="true"/> : <Play size={12} aria-hidden="true"/>}{text}
+      </button>;
+    })}
+  </div>;
 
   function percentage(seconds: number) { return clamp((seconds - viewStart) / (viewEnd - viewStart) * 100, 0, 100); }
 
@@ -204,13 +233,13 @@ export default function SourceComparison(props: Props) {
         setChosenId(event.target.value);
         setOverview(false);
       }}>{materials.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>}
-      <span className="source-review-span">{spanLabel(span, t)}</span>
+      <span className="source-review-span">{noteSelection ? beatSpanLabel(score, bounds, t) : spanLabel(span, t)}</span>
       <button type="button" className="icon-button" aria-label={t('关闭同步校谱')} title={t('关闭同步校谱')} onClick={props.onClose}>
         <X size={16}/>
       </button>
     </div>
     {!material ? <div className="source-review-empty">
-      <span>{t('导入录音后可以在同一小节对照试听。')}</span>
+      <span>{t(noteSelection ? '导入录音后可以对照试听圈选片段。' : '导入录音后可以在同一小节对照试听。')}</span>
       <button type="button" className="secondary-button" onClick={props.onImport}>{t('导入音频')}</button>
     </div> : !wave ? <div className="source-review-empty" role="status">
       {loaded?.material === material ? t('无法读取录音时长') : <><Loader2 size={15} className="spin"/> {t('正在读取录音波形…')}</>}
@@ -222,7 +251,7 @@ export default function SourceComparison(props: Props) {
         {waveform ? <svg viewBox={`0 0 ${plotWidth} ${plotHeight}`} preserveAspectRatio="none" aria-hidden="true" focusable="false"><path d={waveform}/></svg>
           : <span className="source-review-no-wave">{t('该格式仅提供时间轴')}</span>}
         <WaveCursor clock={clock} map={map} start={viewStart} end={viewEnd} clipStart={clipStart} clipEnd={clipEnd} seek={seek} t={t}/>
-        {anchors.map(anchor => {
+        {anchors.filter(anchor => !noteSelection || (anchor.seconds >= viewStart && anchor.seconds <= viewEnd)).map(anchor => {
           const label = anchor.barOffset === reference.barCount ? t('录音对齐终点')
             : t('第 {n} 小节的对齐点', { n: reference.startBar + anchor.barOffset + 1 });
           return <button key={anchor.barOffset} type="button" role="slider" className="source-review-anchor"
@@ -235,17 +264,7 @@ export default function SourceComparison(props: Props) {
         })}
       </div>
       <div className="source-review-footer">
-        <div className="source-review-players" aria-label={t('对照试听来源')}>
-          {variants.map(({ kind, label }) => {
-            const playing = active === kind;
-            return <button key={kind} type="button" className="text-button compact" aria-pressed={playing}
-              disabled={kind === 'proposal' && !proposalAvailable}
-              title={kind === 'proposal' && !proposalAvailable ? t('此段暂无可试听的提案') : undefined}
-              onClick={() => props.onPlay(kind, { material, span, reference })}>
-              {playing ? <Pause size={12} aria-hidden="true"/> : <Play size={12} aria-hidden="true"/>}{t(label)}
-            </button>;
-          })}
-        </div>
+        {players}
         <div className="source-review-alignment">
           {(base.startBar !== span.startBar || base.startBar + base.barCount !== span.endBar + 1)
             && <span className="source-review-guide">{t('对齐 · {span}', {
@@ -261,5 +280,6 @@ export default function SourceComparison(props: Props) {
         </div>
       </div>
     </>}
+    {noteSelection && !source && <div className="source-review-footer">{players}</div>}
   </section>;
 }

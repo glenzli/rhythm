@@ -1,9 +1,10 @@
 import type { ChatTurn } from '../codex/client';
 import {
-  applyProposal, barCount, compareNotes, noteVelocity, noteVoice, validateScore,
+  applyProposal, barCount, compareNotes, inMeasureRange, noteVelocity, noteVoice, validateScore,
   type MeasureEdit, type MeasureRange, type NoteEvent, type Score, type ScoreProposal, type Track,
 } from './score';
 import type { BarSpan } from './playbackPlan';
+import { applyReviewedNotes, reviewNoteProposal } from './noteEdits';
 
 export interface ChangedMeasure {
   track: Track;
@@ -158,6 +159,31 @@ export class ProposalTieConflict extends Error {
   constructor(readonly bars: number[]) { super('相邻小节的延音线需要一起核对'); }
 }
 
+export function acceptProposal(score: Score, turn: ChatTurn): Score | undefined {
+  if (turn.status) return;
+  const conflict = '提案与当前谱有冲突，请选择要采纳的改动。';
+  if (turn.noteProposal) {
+    const review = reviewNoteProposal(score, turn);
+    if (review.changes.some(change => change.state === 'conflict')) throw new Error(conflict);
+    const selected = review.changes.filter(change => change.state === 'available').map(change => change.edit.noteId);
+    return selected.length ? applyReviewedNotes(score, review, selected) : undefined;
+  }
+  const review = reviewProposal(score, turn);
+  if (review.global) {
+    if (!review.wholeAvailable) throw new Error(conflict);
+    return review.after;
+  }
+  if (review.before.key !== score.key || review.bars.some(bar => bar.state === 'conflict')) throw new Error(conflict);
+  const scope = turn.range;
+  if (scope && review.bars.some(bar => bar.state === 'available'
+    && bar.measures.some(change => !inMeasureRange(scope, change.track.id, bar.bar)))) {
+    throw new ProposalTieConflict(review.bars.filter(bar => bar.measures.some(change => !inMeasureRange(scope, change.track.id, bar.bar)))
+      .map(bar => bar.bar));
+  }
+  const selected = review.bars.filter(bar => bar.state === 'available').map(bar => bar.bar);
+  return selected.length ? applyReviewedBars(score, review, selected) : undefined;
+}
+
 export function remainingProposal(score: Score, turn: ChatTurn,
   { range, measuresOnly = false }: { range?: MeasureRange; measuresOnly?: boolean } = {}): ScoreProposal | undefined {
   if (!turn.proposal || turn.status) return;
@@ -190,7 +216,14 @@ export function validateProposalRevision(proposal: ScoreProposal, pending: Score
 }
 
 export function comparisonProposalScore(score: Score, turn: ChatTurn, span: BarSpan): Score | undefined {
-  if (!turn.proposal || turn.status) return;
+  if (turn.status) return;
+  if (turn.noteProposal) {
+    const review = reviewNoteProposal(score, turn);
+    const inSpan = review.changes.filter(change => change.state === 'available'
+      && change.address.bar >= span.startBar && change.address.bar <= span.endBar);
+    return inSpan.length ? applyReviewedNotes(score, review, inSpan.map(change => change.edit.noteId)) : undefined;
+  }
+  if (!turn.proposal) return;
   const review = reviewProposal(score, turn);
   if (review.wholeAvailable) return review.after;
   const available = review.bars.filter(bar => bar.state === 'available');

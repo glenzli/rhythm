@@ -1,6 +1,8 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { CodexReply, Meter, MeasureRange, ScoreProposal } from '../music/score';
+import type { NoteEdit, NoteProposal } from '../music/noteEdits';
+import type { FinishedRecording } from '../project/mixedRecording';
 
 export interface CodexToolActivity {
   toolId: string;
@@ -21,8 +23,12 @@ export interface ChatTurn {
   reply?: string;
   error?: string;
   proposal?: ScoreProposal;
+  noteProposal?: NoteProposal;
+  passageVersion?: { passageId: string; versionId: string };
   base?: string;
   status?: 'applied' | 'discarded';
+  acceptedAutomatically?: true;
+  reviewNotice?: string;
   tools?: CodexToolActivity[];
   sessionState?: SessionContinuity;
   range?: MeasureRange;
@@ -90,6 +96,33 @@ export interface CodexModel {
   inputModalities?: ('text' | 'image' | 'audio')[];
   supportedReasoningEfforts: { reasoningEffort: string; description?: string }[];
 }
+
+export function preferredCodexModel(models: CodexModel[], preferred = '') {
+  return models.find(model => model.model === preferred) ?? models.find(model => model.model === 'gpt-6.3-astra')
+    ?? models.find(model => model.isDefault) ?? models[0];
+}
+
+export function codexModelEffort(model: CodexModel, preferred = ''): string {
+  const { defaultReasoningEffort, supportedReasoningEfforts } = model;
+  if (supportedReasoningEfforts.some(item => item.reasoningEffort === preferred)) return preferred;
+  if (!supportedReasoningEfforts.length || supportedReasoningEfforts.some(item => item.reasoningEffort === defaultReasoningEffort)) {
+    return defaultReasoningEffort;
+  }
+  return supportedReasoningEfforts[0].reasoningEffort;
+}
+
+export function codexModelLabel(model: CodexModel) {
+  return (model.displayName || model.model).replace(/^(GPT-\d+(?:\.\d+)*)-(Sol|Astra|Carbon|Terra|Luna)$/, '$1 $2');
+}
+
+const effortLabels = new Map([
+  ['none', 'None'], ['minimal', 'Minimal'], ['low', 'Low'], ['medium', 'Medium'],
+  ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max'], ['ultra', 'Ultra'], ['persistent', 'Persistent'],
+]);
+export const codexEffortLabel = (effort: string) => effortLabels.get(effort) ?? effort;
+
+export interface CodexCatalog { models: CodexModel[]; executablePath: string }
+
 export interface CodexAudioAttachment {
   id: string;
   name: string;
@@ -99,22 +132,26 @@ export interface CodexAudioAttachment {
   selected: boolean;
 }
 export const desktop = isTauri();
-export async function modelCatalog() {
-  const models = await invoke<CodexModel[]>('codex_models');
-  return models.filter(model => !model.hidden && model.model);
+export async function modelCatalog(codexPath = '') {
+  const catalog = await invoke<CodexCatalog>('codex_models', { codexPath: codexPath || undefined });
+  return { ...catalog, models: catalog.models.filter(model => !model.hidden && model.model) };
 }
 export async function askCodex(request: {
-  requestId: string; conversationId: string; previousTurnId?: string; model: string; effort: string; context: unknown; message: string;
+  requestId: string; conversationId: string; previousTurnId?: string; model: string; effort?: string; codexPath?: string; context: unknown; message: string;
   audioAttachments: CodexAudioAttachment[];
 }) {
   const reply = await invoke<CodexReply & { tools?: CodexToolActivity[]; workingNotes?: string | null;
-    sourceReferences?: SourceReference[]; sessionState?: SessionContinuity; proposalError?: string }>('codex_chat', { request });
+    sourceReferences?: SourceReference[]; sessionState?: SessionContinuity; proposalError?: string;
+    recordingResults?: FinishedRecording[]; noteEdits?: NoteEdit[] }>('codex_chat', { request });
   if (!reply || typeof reply.reply !== 'string' || !Object.hasOwn(reply, 'proposal')) {
     throw new Error('Codex 返回了无效的会话结果');
   }
   return reply;
 }
 export const stopCodex = (requestId: string) => invoke('cancel_codex', { requestId });
+export function steerCodex(requestId: string, message: string, recording?: CodexAudioAttachment) {
+  return invoke<boolean>('steer_codex', { request: { requestId, message, recording } });
+}
 export function onCodexProgress(callback: (payload: CodexProgress) => void) {
   return listen<CodexProgress>('codex-progress', event => callback(event.payload));
 }

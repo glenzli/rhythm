@@ -3,7 +3,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { audioContext, AudioOutputChangedError, AudioOutputUnavailableError, isCurrentAudioContext, OUTPUT_SETTLE_MS, resetAudioContext } from './audioOutput';
 import { audibleTrackIds, barTicks, DEFAULT_VELOCITY, instrumentSettings, masterVolume, PPQ, roomLevel, sustainedNotes, type Instrument, type Score, type Track } from './score';
 import { stereoMeter, type MixerLevels } from './levels';
-import { PlaybackPlan, playbackTick, playbackWindow, type BarSpan } from './playbackPlan';
+import { PlaybackPlan, playbackStart, playbackTick, playbackWindow, type BarSpan, type PlaybackWindow } from './playbackPlan';
 import { tempoTimeline } from './tempo';
 import { holdPedaledNotes } from './pedal';
 import { indexInstrumentBank, layersFor, sampleFor, type InstrumentBank, type Sample } from './instrumentBank';
@@ -373,6 +373,7 @@ export async function openPianoMonitor(score: Pick<Score, 'masterVolume' | 'room
 }
 
 interface PlaybackSession {
+  position: () => number;
   cancel: () => void;
   recover: (outputChanged: boolean) => void;
   jump: (tick: number) => void;
@@ -508,7 +509,7 @@ export async function* renderScoreAudioBlocks(score: Score, frames: number, star
   }
 }
 
-interface PlaybackOptions { loop?: boolean; metronome?: boolean; span?: BarSpan }
+interface PlaybackOptions { loop?: boolean; metronome?: boolean; span?: BarSpan; window?: PlaybackWindow; reuseOutput?: boolean }
 export interface PlaybackPosition {
   position: () => number;
   subscribe: (listener: () => void) => () => void;
@@ -522,6 +523,7 @@ export function usePlayback(onError: (message: string) => void) {
   const viewTick = useRef(0);
   const listeners = useRef(new Set<() => void>());
   const position = useCallback(() => viewTick.current, []);
+  const livePosition = useCallback(() => active.current?.position() ?? viewTick.current, []);
   const subscribe = useCallback((listener: () => void) => {
     listeners.current.add(listener);
     return () => { listeners.current.delete(listener); };
@@ -550,16 +552,17 @@ export function usePlayback(onError: (message: string) => void) {
   const readLevels = useCallback(() => active.current?.readLevels() ?? null, []);
   const stopMetering = useCallback(() => active.current?.stopMetering(), []);
   useEffect(() => () => { active.current?.cancel(); }, []);
-  const play = useCallback(async (score: Score, { loop: initialLoop = false, metronome: initialClick = false, span }: PlaybackOptions = {}) => {
+  const play = useCallback(async (score: Score, { loop: initialLoop = false, metronome: initialClick = false,
+    span, window: explicitWindow, reuseOutput }: PlaybackOptions = {}) => {
     stop();
     // A fresh desktop transport also recovers if a driver change went unreported.
-    if (isTauri()) resetAudioContext();
-    const bounds = playbackWindow(score, span);
+    if (isTauri() && !reuseOutput) resetAudioContext();
+    const bounds = explicitWindow ?? playbackWindow(score, span);
     const timeline = tempoTimeline(score);
     const window = { start: timeline.secondsAt(bounds.start), end: timeline.secondsAt(bounds.end) };
     let loop = initialLoop;
     let metronome = initialClick;
-    const positionInWindow = () => tickRef.current >= bounds.start && tickRef.current < bounds.end ? tickRef.current : bounds.start;
+    const positionInWindow = () => playbackStart(bounds, tickRef.current);
     seek(positionInWindow());
     setLoading(true);
     let frame = 0;
@@ -567,6 +570,7 @@ export function usePlayback(onError: (message: string) => void) {
     let restartTimer: ReturnType<typeof setTimeout> | undefined;
     let run = 0;
     let graph: PlaybackGraph | undefined;
+    let positionOnClock: (() => number) | undefined;
     let recoveredContext = false;
     let prepared: Promise<PreparedSound[]> | undefined;
     let mix: readonly Track[] = score.tracks;
@@ -593,6 +597,7 @@ export function usePlayback(onError: (message: string) => void) {
       clearInterval(scheduler);
       scheduler = undefined;
       const current = graph;
+      positionOnClock = undefined;
       stopMeters();
       graph = undefined;
       if (!current) return;
@@ -717,6 +722,7 @@ export function usePlayback(onError: (message: string) => void) {
         const startSeconds = timeline.secondsAt(startTick);
         const plan = new PlaybackPlan(sounds, bounds, startTick, loop, timeline.secondsAt);
         const currentTick = (time: number) => timeline.tickAt(playbackTick(window, startSeconds, time - startTime, loop));
+        positionOnClock = () => currentTick(ctx.currentTime);
         let lastAudioTime = ctx.currentTime;
         let lastAdvance = performance.now();
         function enqueue() {
@@ -747,7 +753,7 @@ export function usePlayback(onError: (message: string) => void) {
               const at = startTime + note.at;
               const choke = event.cutAt === undefined ? Infinity : at + timeline.secondsAt(event.cutAt)
                 - timeline.secondsAt(event.tick) - note.elapsed;
-              const limit = Math.min(choke, span || loop ? startTime + note.passEnd : Infinity);
+              const limit = Math.min(choke, span || explicitWindow || loop ? startTime + note.passEnd : Infinity);
               const destination = event.trackId === null ? click : strips.get(event.trackId)?.input;
               if (!destination) continue;
               for (const { sample, buffer, weight } of layers) {
@@ -786,11 +792,13 @@ export function usePlayback(onError: (message: string) => void) {
     }
 
     const session: PlaybackSession = {
+      position: () => positionOnClock?.() ?? tickRef.current,
       cancel, recover, jump: reposition, updateMix: setMix, stopMetering: stopMeters,
       setLoop: enabled => {
         if (loop === enabled) return;
+        const tick = playbackStart(bounds, session.position());
         loop = enabled;
-        reposition(positionInWindow());
+        reposition(tick);
       },
       setMetronome: enabled => {
         metronome = enabled;
@@ -805,5 +813,5 @@ export function usePlayback(onError: (message: string) => void) {
     active.current = session;
     await start();
   }, [onError, seek, stop]);
-  return { playing, loading, position, subscribe, seek, jump, setLoop, setMetronome, stop, play, outputChanged, updateMix, readLevels, stopMetering };
+  return { playing, loading, position, livePosition, subscribe, seek, jump, setLoop, setMetronome, stop, play, outputChanged, updateMix, readLevels, stopMetering };
 }

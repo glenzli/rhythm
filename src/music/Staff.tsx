@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Accidental, Beam, Dot, Formatter, Renderer, Stave, StaveConnector, StaveNote, StaveTie, Stem, Voice } from 'vexflow/bravura';
 import { barTicks, connectedPitches, drumKit, durations, inMeasureRange, measureVoices, NOTE_GRID, noteLabel, noteVoice, pianoHand, slots,
   staffVoices, trackClef, type MeasureRange, type Score, type Selection, type Slot, type StaffVoice, type Track } from './score';
@@ -7,6 +7,7 @@ import type { PlaybackPosition } from './playback';
 import { unionPedal } from './pedal';
 import { measureLayoutKey, useStaffInteraction, type StaffPreview, type StaffMeasureLayout, type StaffVoiceLayout } from './useStaffInteraction';
 import { usePreferences } from '../preferences';
+import { noteAddressKey, type NoteAddress } from './noteEdits';
 
 const WIDTH = 776;
 const HEIGHT = 136;
@@ -26,8 +27,11 @@ interface Props {
   editable: boolean;
   entryDuration: number | null;
   draggedDuration: number | null;
+  pickingNotes: boolean;
+  selectedNotes: readonly NoteAddress[];
   onSelect: (selection: Selection, extend?: boolean) => void;
   onSelectRange: (anchor: Selection, end: Selection) => void;
+  onPickNotes: (notes: NoteAddress[], action: 'replace' | 'add' | 'toggle') => void;
   onMove: (source: Selection, destination: Selection, pitches: number[]) => void;
   onInsert: (destination: Selection, duration: number, pitch: number, replace?: boolean) => void;
   barsPerSystem: number;
@@ -115,8 +119,9 @@ function systemPedal(tracks: Track[], first: number, count: number, capacity: nu
     span.start < (first + count) * capacity && span.end > first * capacity) ?? []));
 }
 
-interface SystemProps extends DrawingProps, Pick<Props, 'range' | 'editable' | 'entryDuration'> {
+interface SystemProps extends DrawingProps, Pick<Props, 'range' | 'editable' | 'entryDuration' | 'pickingNotes'> {
   selection: Selection | null;
+  pickedKeys?: ReadonlySet<string>;
   dragSource: Selection | null;
   preview: StaffPreview | null;
   soundingTick: number | null;
@@ -266,7 +271,22 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
             positions.set(slot.start, xs);
             if (slot.rest) layout.rests.set(slot.start, headX);
             else {
-              layout.notes.set(slot.start, { x: headX, ys: ys.slice() });
+              const heads = slot.pitches.map((pitch, i) => {
+                const head = symbol.noteHeads[i];
+                return { pitch, x: head ? head.getAbsoluteX() + head.getWidth() / 2 : headX, y: ys[i] };
+              });
+              layout.notes.set(slot.start, { x: headX, ys: ys.slice(), heads });
+              if (group) for (const head of heads) {
+                const marker = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+                marker.setAttribute('class', 'staff-note-pick-marker');
+                marker.setAttribute('aria-hidden', 'true');
+                marker.setAttribute('data-note-key', noteAddressKey({ trackId: track.id, bar, start: slot.start, voice: number, pitch: head.pitch }));
+                marker.setAttribute('cx', String(head.x));
+                marker.setAttribute('cy', String(head.y));
+                marker.setAttribute('rx', '8');
+                marker.setAttribute('ry', '5.5');
+                group.append(marker);
+              }
               if (slot.tieFromPrevious) {
                 const drawn = lastNotes.get(voiceKey);
                 const previousBar = drawn?.bar ?? bar - 1;
@@ -405,7 +425,8 @@ const StaffDrawing = memo(function StaffDrawing({ score, tracks, first, count, l
   return <div className="staff-render" ref={root}/>;
 }, sameDrawing);
 
-const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, editable, entryDuration, preview, dragSource, forceVisible, ...drawing }: SystemProps) {
+const StaffSystem = memo(function StaffSystem({ selection, range, pickingNotes, pickedKeys, soundingTick, editable,
+  entryDuration, preview, dragSource, forceVisible, ...drawing }: SystemProps) {
   const { t } = usePreferences();
   const root = useRef<HTMLDivElement>(null);
   const shell = useRef<HTMLDivElement>(null);
@@ -436,19 +457,24 @@ const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, 
       const voice = Number(element.dataset.voice);
       const selected = selection?.trackId === element.dataset.trackId && selection?.bar === bar;
       const inRange = !!range && inMeasureRange(range, element.dataset.trackId ?? '', bar);
-      element.classList.toggle('bar-selected', (range ? inRange : selected) && element.classList.contains('bar-area'));
-      element.classList.toggle('symbol-selected', range ? inRange && element.classList.contains('staff-symbol')
-        : selected && !!selection && selection.start === start && noteVoice(selection) === voice);
+      element.classList.toggle('bar-selected', !pickingNotes && (range ? inRange : selected) && element.classList.contains('bar-area'));
+      element.classList.toggle('symbol-selected', !pickingNotes && (range ? inRange && element.classList.contains('staff-symbol')
+        : selected && !!selection && selection.start === start && noteVoice(selection) === voice));
       element.classList.toggle('symbol-drag-origin', !!dragSource && dragSource.trackId === element.dataset.trackId
         && dragSource.bar === bar && dragSource.start === start && noteVoice(dragSource) === voice);
       if (element.classList.contains('staff-symbol')) {
-        if (editable && entryDuration !== null) element.setAttribute('aria-description', t('点击谱面写入当前时值的音符'));
+        if (pickingNotes && element.dataset.rest === 'false') element.setAttribute('aria-description', t('点击加选或取消，拖框圈选音符'));
+        else if (editable && entryDuration !== null) element.setAttribute('aria-description', t('点击谱面写入当前时值的音符'));
         else if (editable && element.dataset.rest === 'false') element.setAttribute('aria-description', t('R 转为休止符，上下拖动调整音高，左右拖动调整拍位，Shift 点击扩展选区'));
         else if (editable) element.setAttribute('aria-description', t('R 转为同时值音符，也可拖入音符替换休止符，拖动空白处选择小节'));
         else element.removeAttribute('aria-description');
       }
     }
-  }, [shown, selection, range, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count, dragSource, editable, entryDuration, t]);
+    for (const marker of container.querySelectorAll<SVGElement>('.staff-note-pick-marker')) {
+      marker.classList.toggle('picked', !!pickedKeys?.has(marker.dataset.noteKey!));
+    }
+  }, [shown, selection, range, score.key, score.meter, score.tempoChanges, upperTrack, lowerTrack, capacity, first, count,
+    dragSource, editable, entryDuration, pickingNotes, pickedKeys, t]);
 
   useEffect(() => {
     const container = root.current;
@@ -470,7 +496,7 @@ const StaffSystem = memo(function StaffSystem({ selection, range, soundingTick, 
   </div>;
 }, (a, b) => sameDrawing(a, b) && a.selection === b.selection && a.range === b.range && a.dragSource === b.dragSource
   && a.soundingTick === b.soundingTick && a.preview === b.preview && a.editable === b.editable && a.entryDuration === b.entryDuration
-  && a.forceVisible === b.forceVisible);
+  && a.forceVisible === b.forceVisible && a.pickingNotes === b.pickingNotes && a.pickedKeys === b.pickedKeys);
 
 interface Playhead { group: SVGGElement; line: SVGLineElement }
 
@@ -523,9 +549,19 @@ export default function Staff(props: Props) {
   const layouts = useRef(new Map<string, StaffMeasureLayout>());
   const playhead = useRef<Playhead | null>(null);
   const wasPlaying = useRef(false);
-  const { root, preview, ...pointerHandlers } = useStaffInteraction({ ...props, layouts: layouts.current });
+  const { root, preview, noteBox, ...pointerHandlers } = useStaffInteraction({ ...props, layouts: layouts.current });
   const capacity = barTicks(props.score.meter);
   const { clock, playing, loading, showPlayhead, zoom, tracks, barsPerSystem } = props;
+  const picksBySystem = useMemo(() => {
+    const systems = new Map<number, Set<string>>();
+    for (const note of props.selectedNotes) {
+      const index = Math.floor(note.bar / barsPerSystem);
+      const keys = systems.get(index) ?? new Set<string>();
+      keys.add(noteAddressKey(note));
+      systems.set(index, keys);
+    }
+    return systems;
+  }, [props.selectedNotes, barsPerSystem]);
   const highlightTick = useSyncExternalStore(clock.subscribe, () =>
     playing ? Math.floor((clock.position() + 1e-7) / NOTE_GRID) * NOTE_GRID : null);
   const playingBar = highlightTick === null ? -1 : Math.floor(highlightTick / capacity);
@@ -567,8 +603,10 @@ export default function Staff(props: Props) {
 
   const entering = props.editable && props.entryDuration !== null;
   const dragging = preview && preview.axis !== 'entry';
-  return <div className={'systems' + (props.editable ? ' staff-editable' : '') + (entering ? ' staff-entering' : '') + (dragging ? ' staff-dragging' : '')}
+  return <div className={'systems' + (props.editable ? ' staff-editable' : '') + (entering ? ' staff-entering' : '')
+    + (dragging ? ' staff-dragging' : '') + (props.pickingNotes ? ' staff-picking-notes' : '')}
     ref={root} tabIndex={-1} {...pointerHandlers} onDragStart={event => event.preventDefault()}>
+    {noteBox && <div className="staff-note-box" style={noteBox} aria-hidden="true"/>}
     {Array.from({ length: Math.ceil(props.tracks[0].measures.length / props.barsPerSystem) }, (_, index) => {
       const first = index * props.barsPerSystem;
       const count = Math.min(props.barsPerSystem, props.tracks[0].measures.length - first);
@@ -576,7 +614,7 @@ export default function Staff(props: Props) {
       const within = (bar: number) => first <= bar && bar < end;
       const range = props.range && props.range.startBar < end && props.range.endBar >= first ? props.range : null;
       return <StaffSystem key={first} score={props.score} tracks={props.tracks} selection={within(props.selection.bar) ? props.selection : null}
-        range={range} editable={props.editable} entryDuration={props.entryDuration}
+        range={range} editable={props.editable} entryDuration={props.entryDuration} pickingNotes={props.pickingNotes} pickedKeys={picksBySystem.get(index)}
         soundingTick={within(playingBar) ? highlightTick : null} layouts={layouts.current} forceVisible={index === cursorSystem}
         dragSource={preview?.source && within(preview.source.bar) ? preview.source : null}
         preview={preview && within(preview.destination.bar) ? preview : null} first={first} count={count}/>;

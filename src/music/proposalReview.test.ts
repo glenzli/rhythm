@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ChatTurn } from '../codex/client';
 import { applyProposal, blankScore, type NoteEvent, type Score, type ScoreProposal } from './score';
 import {
-  applyReviewedBars, comparisonProposalScore, measureNoteChanges, ProposalTieConflict, remainingProposal, reviewProposal, validateProposalRevision,
+  acceptProposal, applyReviewedBars, comparisonProposalScore, measureNoteChanges, ProposalTieConflict, remainingProposal, reviewProposal, validateProposalRevision,
 } from './proposalReview';
 
 function note(pitch: number, extras: Partial<NoteEvent> = {}): NoteEvent {
@@ -18,6 +18,53 @@ function editBar(score: Score, trackIndex: number, bar: number, events: NoteEven
   return { ...score, tracks: score.tracks.map((track, index) => index === trackIndex
     ? { ...track, measures: track.measures.map((earlier, measure) => measure === bar ? events : earlier) } : track) };
 }
+
+describe('whole proposal acceptance', () => {
+  it('merges a local proposal onto the live score and leaves independent edits in place', () => {
+    const base = blankScore();
+    const [right, left] = base.tracks;
+    const turn = turnFor(base, [
+      { bar: 0, trackId: right.id, events: [note(62)] },
+      { bar: 2, trackId: right.id, events: [note(64)] },
+    ]);
+    const live = editBar(editBar(base, 0, 0, [note(62)]), 1, 0, [note(48)]);
+    const accepted = acceptProposal(live, turn)!;
+    expect(accepted.tracks[0].measures).toEqual([[note(62)], [], [note(64)], []]);
+    expect(accepted.tracks.find(track => track.id === left.id)?.measures[0]).toEqual([note(48)]);
+    expect(acceptProposal(accepted, turn)).toBeUndefined();
+    expect(() => acceptProposal(editBar(live, 0, 0, [note(61)]), turn)).toThrow('提案与当前谱有冲突');
+  });
+
+  it('accepts notehead changes without losing other tones and leaves an overlapping edit for review', () => {
+    const empty = blankScore();
+    const score = editBar(empty, 0, 0, [note(60, { pitches: [60, 64, 67], velocities: [61, 72, 83] })]);
+    const trackId = score.tracks[0].id;
+    const turn: ChatTurn = { id: 'tone', user: 'Correct E', target: 'Chord', base: JSON.stringify(score), noteProposal: {
+      scope: { notes: [{ trackId, bar: 0, start: 0, voice: 1, pitch: 64 }], lockPitch: false, lockRhythm: true },
+      edits: [{ noteId: 1, pitch: 65, start: 0, duration: 480 }],
+    } };
+    const live = editBar(score, 0, 0, [note(60, { pitches: [60, 64, 69], velocities: [61, 72, 99] })]);
+    expect(acceptProposal(live, turn)?.tracks[0].measures[0]).toEqual([note(60, { pitches: [60, 65, 69], velocities: [61, 72, 99] })]);
+    expect(() => acceptProposal(editBar(score, 0, 0, [note(66)]), turn)).toThrow('提案与当前谱有冲突');
+  });
+
+  it('requires review for implicit changes outside the selected bars', () => {
+    const first = editBar(blankScore(), 0, 0, [note(60, { start: 1440 })]);
+    const base = editBar(first, 0, 1, [note(60, { tieFromPrevious: [60] })]);
+    const trackId = base.tracks[0].id;
+    const turn = turnFor(base, [{ trackId, bar: 0, events: [] }]);
+    expect(() => acceptProposal(base, { ...turn, range: { trackIds: [trackId], startBar: 0, endBar: 0 } })).toThrow(ProposalTieConflict);
+    expect(acceptProposal(base, turn)?.tracks[0].measures.slice(0, 2)).toEqual([[], [note(60)]]);
+  });
+
+  it('accepts a structural proposal with a matching baseline and preserves a conflicting manual score', () => {
+    const base = blankScore();
+    const trackId = base.tracks[0].id;
+    const turn = turnFor(base, [{ trackId, bar: 4, events: [note(62)] }], { appendBars: 1, bpm: 108 });
+    expect(acceptProposal(base, turn)).toEqual(applyProposal(base, turn.proposal!));
+    expect(() => acceptProposal({ ...base, bpm: 91 }, turn)).toThrow('提案与当前谱有冲突');
+  });
+});
 
 describe('measure-by-measure proposal review', () => {
   it('shows added, removed and modified notes with voice, duration, velocity and tie data', () => {

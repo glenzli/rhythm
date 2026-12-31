@@ -10,6 +10,7 @@ mod codex_audio;
 mod codex_music_tools;
 mod midi_input;
 mod project_io;
+mod recording;
 mod score_draft;
 mod titlebar;
 mod wave_audio;
@@ -35,6 +36,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(codex::Jobs::default())
+        .manage(recording::RuntimeLocator::from_args(&args))
         .manage(midi_input::Input::default())
         .manage(wave)
         .manage(wave_audio::Exports::default())
@@ -49,7 +51,12 @@ fn main() {
             project_io::read_project_document,
             codex::codex_models,
             codex::codex_chat,
+            codex::steer_codex,
             codex::cancel_codex,
+            recording::extract_recording,
+            recording::prepare_voice_classifier,
+            recording::release_voice_classifier,
+            recording::qualify_voice_phrase,
             titlebar::align_native_titlebar,
             midi_input::midi_devices,
             midi_input::midi_connect,

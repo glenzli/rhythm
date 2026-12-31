@@ -8,13 +8,11 @@ import { durationLabel, noteLabel, noteVelocity, noteVoice, PPQ, trackLabel, typ
 import type { ProposalAudition } from './CodexDock';
 
 interface Props {
-  turn: ChatTurn; score: Score; defaultOpen: boolean; t: Translate;
+  turn: ChatTurn; score: Score; t: Translate;
   audition: ProposalAudition | null;
   onAudition: (audition: ProposalAudition, score: Score, span: BarSpan) => void;
   onStopAudition: () => void;
   onApply: (score: Score) => void;
-  onApplyWhole: (score: Score) => void;
-  onDiscard: () => void;
   onRevise?: () => void;
   onLocate: (location: Selection) => void;
 }
@@ -65,18 +63,15 @@ function BarDifferences({ bar, score, t, onLocate }: { bar: ProposalBar; score: 
   </div>;
 }
 
-export default function ProposalReview({ turn, score, defaultOpen, t, audition, onAudition, onStopAudition,
-  onApply, onApplyWhole, onDiscard, onRevise, onLocate }: Props) {
-  const [open, setOpen] = useState(defaultOpen);
+export default function ProposalReview({ turn, score, t, audition, onAudition, onStopAudition, onApply, onRevise, onLocate }: Props) {
   const [expanded, setExpanded] = useState<number | null | undefined>(undefined);
   const [checked, setChecked] = useState<number[]>([]);
   const [error, setError] = useState('');
   const [dependencies, setDependencies] = useState<number[]>([]);
   const analysis = useMemo(() => {
-    if (!open) return null;
     try { return { review: reviewProposal(score, turn) }; }
     catch (failure) { return { error: failure instanceof Error ? failure.message : String(failure) }; }
-  }, [open, score, turn]);
+  }, [score, turn]);
   const review = analysis?.review;
   const available = review?.bars.filter(bar => bar.state === 'available').map(bar => bar.bar) ?? [];
   const selected = available.filter(bar => checked.includes(bar));
@@ -104,14 +99,8 @@ export default function ProposalReview({ turn, score, defaultOpen, t, audition, 
   }
 
   return <div className="proposal-review">
-    <div className="proposal-review-controls">
-      <button type="button" className="secondary-button" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {open ? <ChevronDown size={13}/> : <ChevronRight size={13}/>} {t('逐小节审阅')}
-      </button>
-      <button type="button" className="secondary-button" onClick={onDiscard}>{t('舍弃剩余提案')}</button>
-    </div>
-    {open && analysis?.error && <p role="alert">{t(analysis.error)}</p>}
-    {open && review && <>
+    {analysis.error && <p role="alert">{t(analysis.error)}</p>}
+    {review && <>
       <div className="proposal-actions">
         <button type="button" className="primary-button" disabled={!selected.length} onClick={apply}>
           {selected.length ? t('采纳所选 {n} 小节', { n: selected.length }) : t('采纳所选小节')}
@@ -125,9 +114,6 @@ export default function ProposalReview({ turn, score, defaultOpen, t, audition, 
           onClick={() => { setChecked([...new Set([...selected, ...dependencies.filter(bar => available.includes(bar))])]); setDependencies([]); }}>
           {t('勾选相关小节')}
         </button>}
-        {review.global && <button type="button" className="secondary-button" disabled={!review.wholeAvailable}
-          title={review.wholeAvailable ? undefined : t('乐谱已经发生变化，请让 Codex 根据当前乐谱更新方案。')}
-          onClick={() => onApplyWhole(review.after)}>{t('采纳整份提案')}</button>}
       </div>
       {onRevise && available.length > 0 && <button type="button" className="secondary-button resume-proposal-button"
         onClick={onRevise}>{t('继续修订剩余小节')}</button>}

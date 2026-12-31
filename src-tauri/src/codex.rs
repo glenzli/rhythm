@@ -1,12 +1,13 @@
-use crate::codex_audio::{prepare_audio, AudioAttachment};
+use crate::codex_audio::{prepare_audio, AudioAttachment, PreparedFile};
 use crate::{
     codex_music_tools::{self, Workspace},
+    recording::{FinishedRecording, Interpretation, MixedRecording, RuntimeLocator},
     score_draft::proposal_schema,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
@@ -16,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::oneshot,
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -25,24 +26,67 @@ const AUDIO_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
 const INLINE_SCORE_BYTES: usize = 24 * 1024;
 const EXCERPT_BARS: usize = 8;
+const MAX_FOLLOWUP_RECORDINGS: usize = 24;
 const INSTRUCTIONS: &str = r#"You are Rhythm's music score co-editor. Reply in the user's language. If it is ambiguous, use scoreContext.interfaceLanguage when present.
 Each user turn supplies the authoritative CURRENT editable score (including applied proposals and manual edits), the current selection, available project recordings, and the latest userRequest. This is a continuation of the same composition. Historical scores, private drafts and unaccepted proposals in the thread or restored conversation are context only. Preserve current musical content and user requirements. The latest explicit user instruction takes precedence when requirements change.
+Additional user requests may arrive while working. Apply them to the current task and private draft, honoring the original turn's edit scope. A follow-up may include a mixed recording or its local interpretation and an attachment with a new audioIndex. Treat it as part of the same request. When the output schema asks for recordingInterpretations, include all whole recordings from this turn, including follow-ups. Return an empty list when there were no whole recordings.
 When scoreContext.scoreExcerpt is present, score contains the current whole-score metadata and track IDs, and scoreExcerpt contains the current measures for its zero-based startBar and barCount. Read other bars with rhythm_read_draft before making note-specific edits there. The private draft always starts from the complete current score. The excerpt does not constrain which bars a tool can read.
 Interpret the user's intent before choosing tools. For ordinary score edits, simplification, arrangement, harmony or style changes, start from the existing score and work on the requested notes, tracks or bars. Selecting a recording makes it available as a reference; it does not request transcription. Inspect the source only when the request needs its acoustic evidence. For local corrections compare the relevant bars with the corresponding recording intervals, reusing known timing and cached evidence. Re-establish global timing or transcribe the whole piece only when necessary for the requested task. Keep independently timed piano hands and preserve the requested melody, rhythm, harmony and other tracks. If the target scope is 'auto', the supplied selection is the default focus; an explicit user request for a different passage or the whole score determines the intended scope. If the target scope is 'range', the selected tracks and inclusive zero-based bar interval define the edit boundary. A whole-score target makes all bars eligible; make only necessary changes.
 Use only the explicitly provided Rhythm tools. Read or edit the private draft starting from the current score each turn. Each measure replacement uses exact track IDs and zero-based bar indices. Notes have start and duration in ticks (480 ticks per quarter note). Allowed durations: 120, 240, 360, 480, 720, 960, 1440, 1920. Starts are multiples of 120 ticks; gaps represent rests. Notes in the same voice must be sorted by start and must fit the measure without overlap. Voices 1 and 2 on one staff can overlap. A score event without voice uses voice 1. Chords share one event, up to six pitches. Velocities are integers from 1 to 127 in the same order as pitches. Use null to preserve the velocities of matched pitches and use 84 for new pitches. Preserve untouched events across both voices when replacing a measure. Two tracks of the same piano or electric-piano instrument sharing pianoPair are the right (treble) and left (bass) hand of one keyboard. MIDI pitch ranges by instrument: piano 21–108, electric-piano 33–96, guitar (nylon) 40–83, steel-guitar 40–84, clean-guitar 40–85, electric-bass 28–55, cello 36–77, strings 36–91, flute 60–96, pad 36–96, marimba 41–96. Drum pitches are 36 kick, 38 snare, 42 closed hat, 45 low tom, 46 open hat, 49 crash, 50 high tom and 51 ride. Meters: 4/4, 3/4, 2/4, 6/8; keys: Cb, Gb, Db, Ab, Eb, Bb, F, C, G, D, A, E, B, F#, C#, Abm, Ebm, Bbm, Fm, Cm, Gm, Dm, Am, Em, Bm, F#m, C#m, G#m, D#m, A#m. Set meter, key, title or bpm to null to keep the current values. bpm is the initial quarter-note tempo. tempoChanges is the complete ordered list of later {tick, bpm} marks with absolute score ticks, or null to retain it. Only change it for explicit timing work on the whole score. appendBars extends all tracks up to 256 total bars. Never claim a proposal has been applied.
 The scoreContext.previousDraftProposal, when non-null, is pending work safe to stage on the current baseline and within the current edit scope. The proposalStates entries can list matchedBars already present in the current score and conflictBars with independent edits, using zero-based bar numbers. When target.scope is 'revision', the user chose to revise this pending draft. Only the exact {trackId, bar} pairs in target.measures are editable. Stage the supplied pending changes and make the requested edits within those pairs. Preserve all other measures, including adopted measures, and keep score-wide settings unchanged. For a refinement in other scopes, stage the pending changes with rhythm_edit_draft, then make the requested edits. For an independent edit, start from the current score. When the staged draft has the intended edits return useDraft=true, proposal=null. A direct minimal proposal with useDraft=false is also supported; return null for analysis or discussion only.
+When target.scope is 'notes', only the exact noteheads in target.noteScope.notes can change. Their noteId is the 1-based position in that array and stays the same as a note is moved. Use rhythm_edit_notes with explicit pitch, start and duration for each intended correction. Keep the original values of locked fields, and keep each note in its original track, voice and measure. The ordinary measure edit tool is unavailable for this scope. If referenceMaterialId is set, find its current audioIndex in attachments and inspect the corresponding passage with rhythm_analyze_segment or rhythm_compare_draft before editing. Use target.sourceWindows when present to map the selected notes to recording seconds. Spoken follow-ups keep the same note selection and locks. Return proposal=null and useDraft=true to offer the accumulated selected-note changes for individual review. If no eligible correction is supported by the source, leave the draft unchanged and explain the uncertainty.
 Return workingNotes as a concise updated project-conversation note (or null to retain the previous note). Keep enduring user-stated editing requirements, source/alignment decisions and relevant unresolved uncertainties for later turns and reopening. Record decisions accurately and distinguish tentative findings. Do not repeat the entire score or conversation. The user controls application of each proposal."#;
 
 const AUDIO_INSTRUCTIONS: &str = r#"
-The current scoreContext.attachments lists the project's recordings, their stable material IDs, latest 1-based audioIndex, selection hints, and cached acoustic intervals. Use the CURRENT audioIndex for tools. Audio is delivered on demand only, with numeric evidence and visual or playable clips when supported by the selected model. Do not claim listening to clips that were not supplied. An attachment selection indicates a preferred reference, not a request to analyze it.
+The current scoreContext.attachments lists the project's recordings, their stable material IDs, latest 1-based audioIndex, selection hints, and cached acoustic intervals. Use the CURRENT audioIndex for tools. Regular audio references are available on demand, with numeric evidence and visual or playable clips when supported by the selected model. Do not claim listening to audio that was not supplied. A regular attachment selection indicates a preferred reference, not a request to analyze it.
+When scoreContext.mixedRecordings is present, the whole recordings follow the text in that order. Treat the spoken instructions as part of the latest user request. Return one recordingInterpretations entry for each materialId, with the spoken transcript and the startMs/endMs of each distinct hummed phrase. Use absolute milliseconds into that recording. Exclude ordinary speech and silence from melodyRanges and use an empty list if there was no humming. If scoreContext.localRecordings is present instead, use its already transcribed instructions and melody ranges for the same task. For either path, when the task needs notation, use rhythm_analyze_segment on the relevant ranges of the original recording to verify pitch and rhythm, rather than relying on listening alone. Saving hummed phrases as materials does not apply a score edit. If the take only contains humming and the user supplied no other instruction, propose an editable melody for the current target. If the recording provides neither speech nor humming, report that and only make changes separately requested in writing.
+When scoreContext.hummedMelodyMaterialIds is present, look up those material IDs in the current attachments in the supplied order. They are the freshly recorded melody fragments for the user's spoken or typed instructions. For a transcription, inspect the relevant clips with rhythm_analyze_segment. Treat sustained fundamentals as one melody voice and use the surrounding score's meter and tempo as the initial notation grid. Keep the sung phrasing, omit incidental breaths, vibrato and overtones, and add chords or other parts only when requested. Use the requested location or the current selection. If the timing admits more than one plausible notation, choose a singable draft and note the ambiguity briefly.
 For a new transcription or when global time is genuinely uncertain, rhythm_audio_overview measures duration, pulse candidates and phase. Confirm beat level, meter and downbeat before changing musical time. For local correction or alignment, use existing sourceReferences and cachedEvidence. Prefer user-confirmed references marked manual, whose anchors give absolute recording seconds at bar offsets from startBar. Other references describe past comparison intervals and do not imply an applied proposal. Use relevant exact intervals (up to 24 seconds) with rhythm_analyze_segment. The source times are absolute seconds. Existing analyzed intervals can be retrieved without another spectral analysis. Consider harmonics, overlapping instruments, fast attacks and sustained notes. Avoid rechecking unrelated bars when editing or simplifying the score.
 Use rhythm_compare_draft when the user requests fidelity to the original or needs a local acoustic check. Compare the current private draft with the aligned source interval. Pass both sourceStartSeconds and sourceEndSeconds when a manual alignment locates both boundaries. If the recording drifts across several anchors, compare shorter anchored passages. The tool recomputes draft diagnostics against cached source evidence; consider actual clips and diagnostics, revise and compare again where needed. For new transcription, stage and compare the relevant draft wherever local analysis is available. Preserve previously verified sections. For creative simplification and other score-only editing, use the current notation and omit audio calls unless they answer a concrete uncertainty. Report meaningful uncertainty in pitch, timing, harmony or incomplete coverage. No tools may edit the saved project directly.
 "#;
 
 #[derive(Default)]
 pub struct Jobs {
-    active: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
+    active: Mutex<Option<ActiveChat>>,
     live: tokio::sync::Mutex<Option<LiveConversation>>,
+}
+
+struct ActiveChat {
+    request_id: String,
+    cancel: Option<oneshot::Sender<()>>,
+    followups: mpsc::Sender<Followup>,
+    recording_context: watch::Receiver<Option<RecordingContext>>,
+    locale: String,
+}
+
+#[derive(Clone)]
+struct RecordingContext {
+    directory: PathBuf,
+    direct: bool,
+}
+
+struct Followup {
+    message: String,
+    audio: Option<(PreparedFile, MixedRecording, Option<Interpretation>)>,
+    reply: oneshot::Sender<Result<bool, String>>,
+}
+
+struct SentFollowup {
+    recording: Option<(MixedRecording, Option<Interpretation>)>,
+    reply: oneshot::Sender<Result<bool, String>>,
+}
+
+struct FollowupInbox {
+    requests: mpsc::Receiver<Followup>,
+    recording_context: watch::Sender<Option<RecordingContext>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowupRequest {
+    request_id: String,
+    message: String,
+    recording: Option<AudioAttachment>,
 }
 
 #[derive(Deserialize)]
@@ -54,15 +98,35 @@ pub struct ChatRequest {
     previous_turn_id: Option<String>,
     model: String,
     effort: Option<String>,
+    codex_path: Option<String>,
     context: Value,
     message: String,
     #[serde(default)]
     audio_attachments: Vec<AudioAttachment>,
 }
 
-fn executable_candidates() -> Vec<PathBuf> {
+fn bundled_cli(app: &Path) -> [PathBuf; 2] {
+    let resources = app.join("Contents/Resources/codex-cli");
+    [
+        resources.join("CodexCLI.app/Contents/MacOS/codex"),
+        resources.join("bin/codex"),
+    ]
+}
+
+fn executable_candidates(configured: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    if let Some(path) = configured.map(str::trim).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err("请使用 Codex 可执行文件或应用的绝对路径。".into());
+        }
+        return if path.is_dir() && path.extension().is_some_and(|extension| extension == "app") {
+            Ok(bundled_cli(&path).into())
+        } else {
+            Ok(vec![path])
+        };
+    }
     if let Some(explicit) = std::env::var_os("RHYTHM_CODEX_BIN").filter(|value| !value.is_empty()) {
-        return vec![PathBuf::from(explicit)];
+        return Ok(vec![PathBuf::from(explicit)]);
     }
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
@@ -72,33 +136,35 @@ fn executable_candidates() -> Vec<PathBuf> {
         paths.push(PathBuf::from(home).join(".local/bin/codex"));
     }
     for application in ["Codex.app", "ChatGPT.app"] {
-        let root = PathBuf::from("/Applications")
-            .join(application)
-            .join("Contents/Resources");
-        paths.push(root.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"));
-        paths.push(root.join("codex-cli/bin/codex"));
+        paths.extend(bundled_cli(&Path::new("/Applications").join(application)));
     }
     paths.extend([
         PathBuf::from("/opt/homebrew/bin/codex"),
         PathBuf::from("/usr/local/bin/codex"),
     ]);
-    paths
+    Ok(paths)
 }
 
 struct Session {
     _child: Child,
+    executable: PathBuf,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    line: Vec<u8>,
     max_message: u64,
 }
 
 impl Session {
-    fn spawn(directory: &Path, disabled_servers: &[String]) -> Result<Self, String> {
-        for binary in executable_candidates() {
+    fn spawn(
+        directory: &Path,
+        disabled_servers: &[String],
+        configured: Option<&str>,
+    ) -> Result<Self, String> {
+        for binary in executable_candidates(configured)? {
             if !binary.is_file() {
                 continue;
             }
-            let mut command = Command::new(binary);
+            let mut command = Command::new(&binary);
             command
                 .arg("app-server")
                 .current_dir(directory)
@@ -138,11 +204,16 @@ impl Session {
                 let output = BufReader::new(child.stdout.take().ok_or("Codex stdout unavailable")?);
                 return Ok(Self {
                     _child: child,
+                    executable: binary,
                     input,
                     output,
+                    line: Vec::new(),
                     max_message: MAX_MESSAGE,
                 });
             }
+        }
+        if configured.is_some_and(|path| !path.trim().is_empty()) {
+            return Err("无法从设置中的路径启动 Codex。请检查可执行文件或应用。".into());
         }
         Err("没有找到本机 Codex CLI。请安装并登录 Codex，或设置 RHYTHM_CODEX_BIN。".into())
     }
@@ -160,23 +231,26 @@ impl Session {
 
     async fn next(&mut self) -> Result<Value, String> {
         loop {
-            let mut line = Vec::new();
+            // A follow-up can win the select while stdout is between chunks of a JSON line.
+            let remaining = self.max_message + 1 - self.line.len() as u64;
             let count = (&mut self.output)
-                .take(self.max_message + 1)
-                .read_until(b'\n', &mut line)
+                .take(remaining)
+                .read_until(b'\n', &mut self.line)
                 .await
                 .map_err(|_| "Codex 读取失败")?;
             if count == 0 {
                 return Err("Codex App Server 已退出".into());
             }
-            if count as u64 > self.max_message {
+            if self.line.len() as u64 > self.max_message {
                 return Err("Codex 响应超过大小上限".into());
             }
-            if line.iter().all(u8::is_ascii_whitespace) {
+            if self.line.iter().all(u8::is_ascii_whitespace) {
+                self.line.clear();
                 continue;
             }
             let message: Value =
-                serde_json::from_slice(&line).map_err(|_| "Codex 返回了无效消息")?;
+                serde_json::from_slice(&self.line).map_err(|_| "Codex 返回了无效消息")?;
+            self.line.clear();
             return Ok(message);
         }
     }
@@ -253,22 +327,42 @@ impl Session {
     }
 }
 
-fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["reply","proposal","useDraft","workingNotes"],"properties":{
+fn schema(with_recordings: bool, notes_only: bool) -> Value {
+    let proposal = if notes_only {
+        json!({"type":"null"})
+    } else {
+        json!({"anyOf":[{"type":"null"},proposal_schema()]})
+    };
+    let mut schema = json!({"type":"object","additionalProperties":false,"required":["reply","proposal","useDraft","workingNotes"],"properties":{
         "reply":{"type":"string"},
-        "proposal":{"anyOf":[{"type":"null"},proposal_schema()]},
+        "proposal":proposal,
         "useDraft":{"type":"boolean","description":"Choose the accumulated validated private score draft; set proposal to null when true."},
         "workingNotes":{"anyOf":[{"type":"null"},{"type":"string"}],"description":"Updated concise durable conversation note or null to retain it."}
-    }})
+    }});
+    if with_recordings {
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("recordingInterpretations"));
+        schema["properties"]["recordingInterpretations"] = json!({"type":"array","items":{
+            "type":"object","additionalProperties":false,"required":["materialId","transcript","melodyRanges"],"properties":{
+                "materialId":{"type":"string"}, "transcript":{"type":"string"},
+                "melodyRanges":{"type":"array","items":{"type":"object","additionalProperties":false,
+                    "required":["startMs","endMs"],"properties":{"startMs":{"type":"integer"},"endMs":{"type":"integer"}}}}
+            }
+        }});
+    }
+    schema
 }
 
 struct LiveConversation {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     session: Session,
     thread_id: String,
     conversation_id: String,
     last_turn_id: Option<String>,
     model: String,
+    codex_path: Option<String>,
     supports_audio: bool,
     supports_image: bool,
     next_request: u32,
@@ -280,17 +374,18 @@ impl LiveConversation {
             && self.conversation_id == request.conversation_id
             && self.last_turn_id == request.previous_turn_id
             && self.model == request.model
+            && self.codex_path == request.codex_path
     }
 
     async fn start(request: &ChatRequest) -> Result<Self, String> {
         let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let mut session = Session::spawn(directory.path(), &[])?;
+        let mut session = Session::spawn(directory.path(), &[], request.codex_path.as_deref())?;
         session.initialize().await?;
         session.check_account().await?;
         let servers = session.enabled_servers(directory.path()).await?;
         if !servers.is_empty() {
             drop(session);
-            session = Session::spawn(directory.path(), &servers)?;
+            session = Session::spawn(directory.path(), &servers, request.codex_path.as_deref())?;
             session.initialize().await?;
             if !session.enabled_servers(directory.path()).await?.is_empty() {
                 return Err("无法建立独立的乐谱编辑会话".into());
@@ -329,12 +424,13 @@ impl LiveConversation {
             .ok_or("无法建立 Codex 会话")?
             .to_owned();
         Ok(Self {
-            _directory: directory,
+            directory,
             session,
             thread_id,
             conversation_id: request.conversation_id.clone(),
             last_turn_id: None,
             model: request.model.clone(),
+            codex_path: request.codex_path.clone(),
             supports_audio: accepts("audio"),
             supports_image: accepts("image"),
             next_request: 10,
@@ -342,23 +438,24 @@ impl LiveConversation {
     }
 }
 
-async fn models() -> Result<Value, String> {
+async fn models(codex_path: Option<&str>) -> Result<Value, String> {
     let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut session = Session::spawn(directory.path(), &[])?;
+    let mut session = Session::spawn(directory.path(), &[], codex_path)?;
     session.initialize().await?;
     session.check_account().await?;
     let result = session
         .call(4, "model/list", json!({"limit":100,"includeHidden":false}))
         .await?;
-    result
+    let entries = result
         .get("data")
-        .cloned()
-        .ok_or_else(|| "无法读取 Codex 模型目录".into())
+        .and_then(Value::as_array)
+        .ok_or("无法读取 Codex 模型目录")?;
+    Ok(json!({"models":entries,"executablePath":session.executable.to_string_lossy()}))
 }
 
 #[tauri::command]
-pub async fn codex_models() -> Result<Value, String> {
-    timeout(Duration::from_secs(30), models())
+pub async fn codex_models(codex_path: Option<String>) -> Result<Value, String> {
+    timeout(Duration::from_secs(30), models(codex_path.as_deref()))
         .await
         .map_err(|_| "连接 Codex 超时")?
 }
@@ -375,6 +472,11 @@ fn model_score_excerpt(score: &Value, target: &Value) -> Option<(Value, Value)> 
             .as_array()?
             .iter()
             .filter_map(|measure| measure["bar"].as_u64())
+            .min(),
+        Some("notes") => target["noteScope"]["notes"]
+            .as_array()?
+            .iter()
+            .filter_map(|note| note["bar"].as_u64())
             .min(),
         Some("auto") => target["bar"].as_u64(),
         _ => None,
@@ -421,10 +523,68 @@ fn model_score_excerpt(score: &Value, target: &Value) -> Option<(Value, Value)> 
     }
 }
 
+async fn interpret_recordings_locally(
+    recordings: &[MixedRecording],
+    app: Option<&AppHandle>,
+    locale: &str,
+) -> Result<Vec<Interpretation>, String> {
+    let app = app.ok_or("通用录音模型尚未安装。")?;
+    let runtime = app.state::<RuntimeLocator>().read(app)?;
+    let mut results = Vec::with_capacity(recordings.len());
+    for recording in recordings {
+        results.push(recording.interpret_locally(&runtime, locale).await?);
+    }
+    Ok(results)
+}
+
+fn resolve_followup(
+    message: &Value,
+    turn_id: &str,
+    sent: &mut HashMap<u32, SentFollowup>,
+    recordings: &mut Vec<MixedRecording>,
+    local_interpretations: &mut Vec<Interpretation>,
+) -> bool {
+    // Server-initiated tool requests use a separate ID namespace.
+    if message["method"].is_string() {
+        return false;
+    }
+    let Some(followup) = message["id"]
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .and_then(|id| sent.remove(&id))
+    else {
+        return false;
+    };
+    let result = if message["result"]["turnId"].as_str() == Some(turn_id) {
+        if let Some((recording, interpretation)) = followup.recording {
+            recordings.push(recording);
+            local_interpretations.extend(interpretation);
+        }
+        Ok(true)
+    } else if let Some(error) = message["error"]["message"].as_str() {
+        let lower = error.to_ascii_lowercase();
+        if lower.contains("no active turn")
+            || lower.starts_with("expected active turn id")
+            || lower.contains("active turn already ended")
+            || message["error"]["code"] == -32601
+            || (followup.recording.is_some() && lower.contains("audio"))
+        {
+            Ok(false)
+        } else {
+            Err(format!("Codex：{error}"))
+        }
+    } else {
+        Err("Codex 未确认是否收到追加要求。".into())
+    };
+    let _ = followup.reply.send(result);
+    true
+}
+
 async fn chat(
     request: &ChatRequest,
     app: Option<AppHandle>,
     live: &mut Option<LiveConversation>,
+    mut followups: Option<FollowupInbox>,
     mut on_progress: impl FnMut(Value),
 ) -> Result<Value, String> {
     let continuing = live
@@ -452,6 +612,45 @@ async fn chat(
         LiveConversation::start(request).await?
     };
     let audio = prepare_audio(&request.audio_attachments)?;
+    let selected_recordings: HashSet<_> = request.context["mixedRecordingIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| {
+            request
+                .audio_attachments
+                .iter()
+                .any(|item| item.id == *id && item.selected)
+        })
+        .map(str::to_owned)
+        .collect();
+    let (audio, mut recordings) = if selected_recordings.is_empty() {
+        (audio, Vec::new())
+    } else {
+        on_progress(json!({"phase":"audio"}));
+        let directory = native.directory.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let recordings = audio
+                .files
+                .iter()
+                .filter(|file| selected_recordings.contains(&file.id))
+                .map(|file| MixedRecording::new(file, Some(&directory)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, String>((audio, recordings))
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let locale = request.context["interfaceLanguage"]
+        .as_str()
+        .unwrap_or("zh-CN");
+    let mut direct_recordings = !recordings.is_empty() && native.supports_audio;
+    let mut local_interpretations = if !recordings.is_empty() && !direct_recordings {
+        interpret_recordings_locally(&recordings, app.as_ref(), locale).await?
+    } else {
+        Vec::new()
+    };
     let score = request.context.get("score").ok_or("乐谱上下文无效")?;
     let cache_root = app
         .as_ref()
@@ -460,17 +659,29 @@ async fn chat(
     let mut local = Workspace::new(
         audio.files,
         score,
-        app,
+        app.clone(),
         cache_root.as_deref(),
         native.supports_audio,
         native.supports_image,
     )?;
     local.restrict_to(&request.context["target"])?;
+    let notes_only = request.context["target"]["scope"] == "notes";
     let metadata = local.catalog();
     let mut workspace = Some(local);
     let session = &mut native.session;
-    session.max_message = MAX_MESSAGE.saturating_add(audio.encoded_bytes);
+    session.max_message = MAX_MESSAGE
+        .saturating_add(audio.encoded_bytes)
+        .saturating_add(recordings.iter().map(MixedRecording::encoded_size).sum());
     let thread_id = native.thread_id.clone();
+    let mut recording_context = RecordingContext {
+        directory: native.directory.path().to_owned(),
+        direct: native.supports_audio,
+    };
+    if let Some(inbox) = &followups {
+        inbox
+            .recording_context
+            .send_replace(Some(recording_context.clone()));
+    }
     // A live native thread already contains its previous turns.
     let mut context: serde_json::Map<_, _> = request
         .context
@@ -478,7 +689,10 @@ async fn chat(
         .ok_or("乐谱上下文无效")?
         .iter()
         .filter(|(key, _)| {
-            key.as_str() != "score" && !(continuing && key.as_str() == "conversationHistory")
+            !matches!(
+                key.as_str(),
+                "score" | "mixedRecordingIds" | "mixedRecordings" | "localRecordings"
+            ) && !(continuing && key.as_str() == "conversationHistory")
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
@@ -514,26 +728,90 @@ async fn chat(
         "mediaCapabilities".into(),
         json!({"audio":native.supports_audio,"image":native.supports_image}),
     );
-    let prompt =
-        serde_json::to_string(&json!({"scoreContext":context,"userRequest":request.message}))
-            .map_err(|e| e.to_string())?;
-    let request_number = native.next_request;
-    native.next_request += 1;
-    let input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
-    let mut params =
-        json!({"threadId":thread_id,"model":request.model,"input":input,"outputSchema":schema()});
-    if let Some(effort) = &request.effort {
-        params["effort"] = json!(effort);
+    if direct_recordings {
+        context.insert(
+            "mixedRecordings".into(),
+            json!(recordings
+                .iter()
+                .map(MixedRecording::description)
+                .collect::<Vec<_>>()),
+        );
+    } else if !local_interpretations.is_empty() {
+        context.insert("localRecordings".into(), json!(local_interpretations));
     }
+    let turn_params = |context: &serde_json::Map<String, Value>,
+                       audio: &[MixedRecording],
+                       interpret_audio: bool|
+     -> Result<Value, String> {
+        let prompt =
+            serde_json::to_string(&json!({"scoreContext":context,"userRequest":request.message}))
+                .map_err(|e| e.to_string())?;
+        let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
+        input.extend(audio.iter().map(MixedRecording::input));
+        let mut params = json!({"threadId":thread_id,"model":request.model,"input":input,"outputSchema":schema(interpret_audio, notes_only)});
+        if let Some(effort) = &request.effort {
+            params["effort"] = json!(effort);
+        }
+        Ok(params)
+    };
+    let mut request_number = native.next_request;
+    native.next_request += 1;
     on_progress(json!({"phase":"thinking"}));
+    let initial_audio = if direct_recordings {
+        recordings.as_slice()
+    } else {
+        &[]
+    };
+    let interpret_audio = direct_recordings || (followups.is_some() && recording_context.direct);
     session
-        .send(json!({"id":request_number,"method":"turn/start","params":params}))
+        .send(json!({"id":request_number,"method":"turn/start","params":turn_params(&context, initial_audio, interpret_audio)?}))
         .await?;
     let mut turn_id = String::new();
     let mut final_text = None;
     let mut tool_trace = Vec::new();
+    let mut sent = HashMap::new();
     loop {
-        let message = session.next().await?;
+        let message = tokio::select! {
+            result = session.next() => result?,
+            Some(followup) = async { followups.as_mut().unwrap().requests.recv().await },
+                if !turn_id.is_empty() && followups.is_some() && sent.len() < 8 => {
+                let Followup { message, audio, reply } = followup;
+                let mut input = vec![json!({"type":"text","text":message})];
+                let recording = if let Some((file, recording, interpretation)) = audio {
+                    if recordings.len() + sent.len() >= MAX_FOLLOWUP_RECORDINGS
+                        || (!recording_context.direct && interpretation.is_none()) {
+                        let _ = reply.send(Ok(false));
+                        continue;
+                    }
+                    let metadata = workspace.as_mut().ok_or("声学工具会话不可用")?
+                        .add_recording(file, cache_root.as_deref());
+                    input[0]["text"] = json!(json!({"userRequest":message,"attachment":metadata,
+                        "mixedRecording":recording.description(),"localRecording":interpretation}).to_string());
+                    if interpretation.is_none() {
+                        session.max_message = session.max_message.saturating_add(recording.encoded_size());
+                        input.push(recording.input());
+                    }
+                    Some((recording, interpretation))
+                } else {
+                    None
+                };
+                let id = native.next_request;
+                native.next_request += 1;
+                sent.insert(id, SentFollowup { recording, reply });
+                session.send(json!({"id":id,"method":"turn/steer","params":{
+                    "threadId":thread_id,"expectedTurnId":turn_id,"input":input}})).await?;
+                continue;
+            }
+        };
+        if resolve_followup(
+            &message,
+            &turn_id,
+            &mut sent,
+            &mut recordings,
+            &mut local_interpretations,
+        ) {
+            continue;
+        }
         if message["method"].is_string() && message.get("id").is_some() {
             let call = &message["params"];
             let name = call["tool"].as_str().unwrap_or("");
@@ -575,6 +853,31 @@ async fn chat(
         }
         if message["id"].as_u64() == Some(u64::from(request_number)) {
             if let Some(error) = message["error"]["message"].as_str() {
+                // An older client may advertise an audio-capable model but reject localAudio.
+                // Only retry a rejected start. A turn that actually started is never replayed.
+                if direct_recordings
+                    && turn_id.is_empty()
+                    && matches!(message["error"]["code"].as_i64(), Some(-32600 | -32602))
+                    && error.to_ascii_lowercase().contains("audio")
+                {
+                    on_progress(json!({"phase":"audio"}));
+                    local_interpretations =
+                        interpret_recordings_locally(&recordings, app.as_ref(), locale).await?;
+                    direct_recordings = false;
+                    recording_context.direct = false;
+                    if let Some(inbox) = &followups {
+                        inbox
+                            .recording_context
+                            .send_replace(Some(recording_context.clone()));
+                    }
+                    context.remove("mixedRecordings");
+                    context.insert("localRecordings".into(), json!(local_interpretations));
+                    request_number = native.next_request;
+                    native.next_request += 1;
+                    on_progress(json!({"phase":"thinking"}));
+                    session.send(json!({"id":request_number,"method":"turn/start","params":turn_params(&context, &[], false)?})).await?;
+                    continue;
+                }
                 return Err(format!("Codex：{error}"));
             }
             turn_id = message
@@ -660,6 +963,31 @@ async fn chat(
             _ => (),
         }
     }
+    if let Some(inbox) = &mut followups {
+        inbox.requests.close();
+        while let Ok(followup) = inbox.requests.try_recv() {
+            let _ = followup.reply.send(Ok(false));
+        }
+    }
+    // Completion and a steer acknowledgement can cross on the same connection.
+    // Only replay an input when the server has explicitly rejected it.
+    if !sent.is_empty() {
+        let _ = timeout(Duration::from_secs(3), async {
+            while !sent.is_empty() {
+                let message = session.next().await?;
+                resolve_followup(
+                    &message,
+                    &turn_id,
+                    &mut sent,
+                    &mut recordings,
+                    &mut local_interpretations,
+                );
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+    }
+    drop(sent);
     let text = final_text.ok_or("Codex 未返回乐谱结果")?;
     let raw = text.trim();
     let raw = raw
@@ -674,12 +1002,51 @@ async fn chat(
     let result = response
         .as_object_mut()
         .ok_or("Codex 返回的乐谱提案格式无效")?;
+    let supplied = result.remove("recordingInterpretations");
+    if !recordings.is_empty() {
+        let direct_entries = match supplied {
+            Some(Value::Array(entries)) => entries,
+            _ => Vec::new(),
+        };
+        let mut direct: HashMap<_, _> = direct_entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<Interpretation>(entry).ok())
+            .map(|entry| (entry.material_id.clone(), entry))
+            .collect();
+        let mut local: HashMap<_, _> = local_interpretations
+            .into_iter()
+            .map(|entry| (entry.material_id.clone(), entry))
+            .collect();
+        let finished: Vec<FinishedRecording> = recordings
+            .iter()
+            .map(|recording| {
+                if let Some(entry) = local.remove(&recording.material_id) {
+                    recording.finish(entry)
+                } else if let Some(mut entry) = direct.remove(&recording.material_id) {
+                    recording.refine_melody_boundaries(&mut entry);
+                    recording.finish(entry)
+                } else {
+                    recording.unavailable("Codex 没有返回这段录音的讲话或哼唱位置。".into())
+                }
+            })
+            .collect();
+        result.insert("recordingResults".into(), json!(finished));
+    }
     let use_draft = result
         .remove("useDraft")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     let direct = result.remove("proposal").unwrap_or(Value::Null);
-    let proposal = if use_draft {
+    result.remove("noteEdits");
+    let proposal = if notes_only {
+        if use_draft && direct.is_null() {
+            result.insert(
+                "noteEdits".into(),
+                workspace.note_edits().unwrap_or_else(|| json!([])),
+            );
+        }
+        workspace.direct_proposal(direct)
+    } else if use_draft {
         Ok(workspace.final_proposal())
     } else {
         workspace.direct_proposal(direct)
@@ -726,13 +1093,24 @@ pub async fn codex_chat(
     {
         return Err("会话请求无效".into());
     }
-    let (sender, receiver) = oneshot::channel();
+    let (cancel, cancelled) = oneshot::channel();
+    let (sender, requests) = mpsc::channel(8);
+    let (recording_context, context) = watch::channel(None);
     {
         let mut active = jobs.active.lock().map_err(|_| "会话状态无效")?;
-        if active.contains_key(&request.request_id) || !active.is_empty() {
+        if active.is_some() {
             return Err("已有会话正在运行".into());
         }
-        active.insert(request.request_id.clone(), Some(sender));
+        *active = Some(ActiveChat {
+            request_id: request.request_id.clone(),
+            cancel: Some(cancel),
+            followups: sender,
+            recording_context: context,
+            locale: request.context["interfaceLanguage"]
+                .as_str()
+                .unwrap_or("zh-CN")
+                .to_owned(),
+        });
     }
     let deadline = if request.audio_attachments.is_empty() {
         TIMEOUT
@@ -740,23 +1118,97 @@ pub async fn codex_chat(
         AUDIO_TIMEOUT
     };
     let mut live = jobs.live.lock().await;
+    let inbox = FollowupInbox {
+        requests,
+        recording_context,
+    };
     let result = tokio::select! {
-        result = timeout(deadline, chat(&request, Some(app.clone()), &mut live, |mut progress| {
+        result = timeout(deadline, chat(&request, Some(app.clone()), &mut live, Some(inbox), |mut progress| {
             progress["requestId"] = json!(request.request_id);
             let _ = app.emit("codex-progress", progress);
         })) => result.unwrap_or_else(|_| Err("Codex 会话超时".into())),
-        _ = receiver => Err("已停止会话".into()),
+        _ = cancelled => Err("已停止会话".into()),
     };
     if let Ok(mut active) = jobs.active.lock() {
-        active.remove(&request.request_id);
+        *active = None;
     }
     result
 }
 
 #[tauri::command]
+pub async fn steer_codex(
+    request: FollowupRequest,
+    app: AppHandle,
+    jobs: State<'_, Jobs>,
+) -> Result<bool, String> {
+    if request.message.trim().is_empty() || request.message.len() > 48_000 {
+        return Err("会话请求无效".into());
+    }
+    let active = jobs
+        .active
+        .lock()
+        .map_err(|_| "会话状态无效")?
+        .as_ref()
+        .filter(|active| active.request_id == request.request_id && active.cancel.is_some())
+        .map(|active| {
+            (
+                active.followups.clone(),
+                active.recording_context.clone(),
+                active.locale.clone(),
+            )
+        });
+    let Some((sender, mut context, locale)) = active else {
+        return Ok(false);
+    };
+    let audio = if let Some(attachment) = request.recording {
+        let mode = match context.wait_for(Option::is_some).await {
+            Ok(mode) => mode.clone().unwrap(),
+            Err(_) => return Ok(false),
+        };
+        let (file, recording) = tokio::task::spawn_blocking(move || {
+            let mut prepared = prepare_audio(&[attachment])?;
+            let file = prepared.files.pop().ok_or("没有录到音频，请重试。")?;
+            let recording = MixedRecording::new(&file, Some(&mode.directory))?;
+            Ok::<_, String>((file, recording))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let interpretation = if mode.direct {
+            None
+        } else {
+            interpret_recordings_locally(std::slice::from_ref(&recording), Some(&app), &locale)
+                .await?
+                .pop()
+        };
+        Some((file, recording, interpretation))
+    } else {
+        None
+    };
+    let (reply, acknowledged) = oneshot::channel();
+    if sender
+        .send(Followup {
+            message: request.message,
+            audio,
+            reply,
+        })
+        .await
+        .is_err()
+    {
+        return Ok(false);
+    }
+    acknowledged
+        .await
+        .map_err(|_| "Codex 未确认是否收到追加要求。".to_owned())?
+}
+
+#[tauri::command]
 pub fn cancel_codex(request_id: String, jobs: State<'_, Jobs>) {
     if let Ok(mut active) = jobs.active.lock() {
-        if let Some(sender) = active.get_mut(&request_id).and_then(Option::take) {
+        if let Some(sender) = active
+            .as_mut()
+            .filter(|job| job.request_id == request_id)
+            .and_then(|job| job.cancel.take())
+        {
             let _ = sender.send(());
         }
     }
@@ -765,6 +1217,33 @@ pub fn cancel_codex(request_id: String, jobs: State<'_, Jobs>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn model_catalog_uses_explicit_codex_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("Codex CLI");
+        std::fs::write(&executable, r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+        *'"method":"account/read"'*) printf '%s\n' '{"id":2,"result":{"requiresOpenaiAuth":false}}' ;;
+        *'"method":"model/list"'*) printf '%s\n' '{"id":4,"result":{"data":[{"model":"configured-model"}]}}' ;;
+    esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let response = timeout(Duration::from_secs(5), models(executable.to_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["executablePath"], json!(executable));
+        assert_eq!(response["models"][0]["model"], "configured-model");
+        assert!(models(Some("relative/codex")).await.is_err());
+    }
     use base64::{engine::general_purpose::STANDARD, Engine};
 
     #[test]
@@ -847,13 +1326,142 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn follows_up_on_the_active_turn_and_resolves_a_completion_race() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("mock-codex");
+        std::fs::write(&executable, r#"#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+for line in sys.stdin:
+    rpc = json.loads(line)
+    method = rpc.get('method')
+    if method == 'initialize':
+        result = {}
+    elif method == 'account/read':
+        result = {'requiresOpenaiAuth': False}
+    elif method == 'config/read':
+        result = {'config': {}}
+    elif method == 'model/list':
+        result = {'data': [{'model': 'fixture', 'inputModalities': ['text', 'audio']}]}
+    elif method == 'thread/start':
+        result = {'thread': {'id': 'fixture-thread'}, 'isolatedDynamicTools': True}
+    elif method == 'turn/start':
+        assert rpc['id'] == 10
+        assert 'recordingInterpretations' in rpc['params']['outputSchema']['properties']
+        send({'id': rpc['id'], 'result': {'turn': {'id': 'fixture-turn'}}})
+        sys.stdout.write('{"method":"thread/status/changed"')
+        sys.stdout.flush()
+        continue
+    elif method == 'turn/steer':
+        params = rpc['params']
+        assert params['threadId'] == 'fixture-thread' and params['expectedTurnId'] == 'fixture-turn'
+        if rpc['id'] == 11:
+            assert params['input'] == [{'type': 'text', 'text': 'keep the bass'}]
+            print('}', flush=True)
+        elif rpc['id'] == 12:
+            context = json.loads(params['input'][0]['text'])
+            assert context['attachment']['audioIndex'] == 1 and context['mixedRecording']['materialId'] == 'voice'
+            assert params['input'][1]['type'] == 'localAudio'
+            assert Path(params['input'][1]['path']).read_bytes().startswith(b'RIFF')
+        else:
+            assert rpc['id'] == 13
+            reply = json.dumps({'reply':'Both follow-ups received','proposal':None,'useDraft':False,'workingNotes':None,
+                'recordingInterpretations':[{'materialId':'voice','transcript':'keep the rhythm','melodyRanges':[]}]})
+            send({'method':'item/completed','params':{'threadId':'fixture-thread','turnId':'fixture-turn',
+                'item':{'type':'agentMessage','text':reply}}})
+            send({'method':'turn/completed','params':{'threadId':'fixture-thread','turn':{'id':'fixture-turn','status':'completed'}}})
+            send({'id':rpc['id'],'error':{'code':-32600,'message':'no active turn to steer'}})
+            continue
+        result = {'turnId': 'fixture-turn'}
+    else:
+        continue
+    send({'id': rpc['id'],'result':result})
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let request = ChatRequest {
+            request_id: "start".into(),
+            conversation_id: "followup-fixture".into(),
+            previous_turn_id: None,
+            model: "fixture".into(),
+            effort: None,
+            codex_path: executable.to_str().map(str::to_owned),
+            context: json!({"score":{"title":"Test","composer":"","bpm":90,"meter":"4/4","key":"C",
+                "tracks":[{"id":"piano","name":"Piano","instrument":"piano","muted":false,"measures":[[]]}]},"target":{"scope":"score"}}),
+            message: "Inspect the score".into(),
+            audio_attachments: Vec::new(),
+        };
+        let (sender, requests) = mpsc::channel(3);
+        let (recording_context, mut context) = watch::channel(None);
+        let inbox = FollowupInbox {
+            requests,
+            recording_context,
+        };
+        let input = async move {
+            let Ok(mode) = context
+                .wait_for(Option::is_some)
+                .await
+                .map(|mode| mode.clone().unwrap())
+            else {
+                return;
+            };
+            let wav = melody_wav(&[60]);
+            let mut audio = prepare_audio(&[AudioAttachment {
+                id: "voice".into(),
+                name: "voice.wav".into(),
+                mime: "audio/wav".into(),
+                size: wav.len(),
+                selected: true,
+                data_url: format!("data:audio/wav;base64,{}", STANDARD.encode(wav)),
+            }])
+            .unwrap();
+            let file = audio.files.pop().unwrap();
+            let take = MixedRecording::new(&file, Some(&mode.directory)).unwrap();
+            for (text, audio, expected) in [
+                ("keep the bass", None, true),
+                ("follow the recording", Some((file, take, None)), true),
+                ("one more", None, false),
+            ] {
+                let (reply, ack) = oneshot::channel();
+                sender
+                    .send(Followup {
+                        message: text.into(),
+                        audio,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(ack.await.unwrap().unwrap(), expected);
+            }
+        };
+        let (response, ()) = timeout(Duration::from_secs(10), async {
+            let mut live = None;
+            tokio::join!(chat(&request, None, &mut live, Some(inbox), |_| {}), input)
+        })
+        .await
+        .expect("steering should complete in one native turn");
+        let response = response.unwrap();
+        assert_eq!(
+            response["recordingResults"][0]["transcript"],
+            "keep the rhythm"
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "connects to the user's authenticated local Codex account"]
     async fn live_score_turn() {
-        let catalog = timeout(Duration::from_secs(40), models())
+        let catalog = timeout(Duration::from_secs(40), models(None))
             .await
             .unwrap()
             .expect("model directory");
-        let models = catalog.as_array().unwrap();
+        let models = catalog["models"].as_array().unwrap();
         let model = models
             .iter()
             .find(|model| model["model"] == "gpt-6.3-astra")
@@ -865,6 +1473,7 @@ mod tests {
             request_id: "live-score-smoke".into(),
             conversation_id: "live-score-smoke-session".into(),
             previous_turn_id: None,
+            codex_path: None,
             model: name.into(),
             effort: Some("low".into()),
             context: json!({
@@ -879,7 +1488,7 @@ mod tests {
         };
         let response = timeout(
             Duration::from_secs(120),
-            chat(&request, None, &mut None, |_| {}),
+            chat(&request, None, &mut None, None, |_| {}),
         )
         .await
         .unwrap()
@@ -902,8 +1511,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses a Codex App Server model provider; all score and audio data are synthetic"]
     async fn live_continuing_score_session() {
-        let catalog = models().await.expect("model directory");
-        let catalog = catalog.as_array().unwrap();
+        let catalog = models(None).await.expect("model directory");
+        let catalog = catalog["models"].as_array().unwrap();
         let model = catalog
             .iter()
             .find(|model| model["model"] == "gpt-6.3-astra")
@@ -928,13 +1537,14 @@ mod tests {
             request_id: "first".into(),
             conversation_id: "synthetic-session".into(),
             previous_turn_id: None,
+            codex_path: None,
             model: name.clone(),
             effort: Some("low".into()),
             context: json!({"score":score,"target":{"scope":"range","trackIds":["right"],"startBar":0,"endBar":0},"conversationHistory":[]}),
             message: "只修改现有第一小节的 C4 到 C#4。附件无需分析。记住后续保留左手。".into(),
             audio_attachments: vec![attachment()],
         };
-        let first_result = chat(&first, None, &mut live, |_| {}).await.unwrap();
+        let first_result = chat(&first, None, &mut live, None, |_| {}).await.unwrap();
         assert_eq!(first_result["sessionState"], "started");
         assert_eq!(
             first_result["proposal"]["measures"][0]["events"][0]["pitches"],
@@ -947,6 +1557,7 @@ mod tests {
             request_id: "second".into(),
             conversation_id: "synthetic-session".into(),
             previous_turn_id: Some("first".into()),
+            codex_path: None,
             model: name.clone(),
             effort: Some("low".into()),
             context: json!({"score":score,"target":{"scope":"range","trackIds":["right"],"startBar":1,"endBar":1},
@@ -956,7 +1567,7 @@ mod tests {
                     .into(),
             audio_attachments: vec![attachment()],
         };
-        let second_result = chat(&second, None, &mut live, |_| {}).await.unwrap();
+        let second_result = chat(&second, None, &mut live, None, |_| {}).await.unwrap();
         assert_eq!(second_result["sessionState"], "continued");
         assert_eq!(live.as_ref().unwrap().thread_id, thread_id);
         let edits = second_result["proposal"]["measures"].as_array().unwrap();
@@ -976,6 +1587,7 @@ mod tests {
             request_id: "third".into(),
             conversation_id: "synthetic-session".into(),
             previous_turn_id: Some("second".into()),
+            codex_path: None,
             model: name,
             effort: Some("low".into()),
             context: json!({"score":score,"target":{"scope":"score"},
@@ -983,7 +1595,9 @@ mod tests {
             message: "简述我们此前的要求，暂时不修改乐谱。".into(),
             audio_attachments: Vec::new(),
         };
-        let restored_result = chat(&restored, None, &mut live, |_| {}).await.unwrap();
+        let restored_result = chat(&restored, None, &mut live, None, |_| {})
+            .await
+            .unwrap();
         assert_eq!(restored_result["sessionState"], "restored");
         assert_ne!(live.as_ref().unwrap().thread_id, thread_id);
         assert!(restored_result["proposal"].is_null());
@@ -1011,6 +1625,7 @@ mod tests {
         };
         let request = ChatRequest {
             request_id: "live-audio-smoke".into(), conversation_id: "live-audio-smoke-session".into(), previous_turn_id:None,
+            codex_path: None,
             model: "gpt-6.3-astra".into(),
             effort: Some("low".into()),
             context: json!({
@@ -1031,7 +1646,7 @@ mod tests {
         let mut tools = Vec::new();
         let response = timeout(
             Duration::from_secs(300),
-            chat(&request, None, &mut None, |progress| {
+            chat(&request, None, &mut None, None, |progress| {
                 if progress["phase"] == "tool" && progress["status"] != "running" {
                     eprintln!("Rhythm tool {}: {}", progress["tool"], progress["summary"]);
                     if progress["status"] == "completed" {
@@ -1077,6 +1692,62 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "sends the supplied synthetic whole take through the authenticated Codex session"]
+    async fn live_whole_recording_creates_melody_materials() {
+        let fixture = PathBuf::from(std::env::var_os("RHYTHM_AUDIO_FIXTURE").unwrap());
+        let wav = std::fs::read(&fixture).unwrap();
+        let request = ChatRequest {
+            request_id: "whole-recording".into(),
+            conversation_id: "whole-recording-qa".into(),
+            previous_turn_id: None,
+            model: "gpt-6.3-astra".into(),
+            effort: Some("low".into()),
+            codex_path: None,
+            context: json!({"interfaceLanguage":"zh-CN","mixedRecordingIds":["take"],"target":{"scope":"score"},
+                "score":{"title":"Recording QA","composer":"","bpm":96,"meter":"4/4","key":"C",
+                    "tracks":[{"id":"piano","name":"钢琴","instrument":"piano","muted":false,"measures":[[],[],[],[]]}]}}),
+            message: "请理解这份共创录音，保存哼唱片段并转写讲话。本轮只整理素材，请勿修改乐谱。"
+                .into(),
+            audio_attachments: vec![AudioAttachment {
+                id: "take".into(),
+                name: "synthetic.wav".into(),
+                mime: "audio/wav".into(),
+                selected: true,
+                size: wav.len(),
+                data_url: format!("data:audio/wav;base64,{}", STANDARD.encode(&wav)),
+            }],
+        };
+        let response = timeout(
+            Duration::from_secs(150),
+            chat(&request, None, &mut None, None, |_| {}),
+        )
+        .await
+        .expect("whole recording turn timed out")
+        .expect("whole recording turn");
+        assert!(
+            response["proposal"].is_null(),
+            "this turn only prepares source material"
+        );
+        let extracted = &response["recordingResults"][0];
+        assert_eq!(extracted["materialId"], "take");
+        assert!(extracted["transcript"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        let clips = extracted["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 2, "the fixture contains two humming phrases");
+        for (clip, expected) in clips.iter().zip([2866_u64, 8023]) {
+            assert!(clip["startMs"].as_u64().unwrap().abs_diff(expected) < 400);
+            assert!(clip["dataUrl"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:audio/wav;base64,"));
+        }
+        let summary = json!({"transcript":extracted["transcript"],"clips":clips.iter()
+            .map(|clip| json!({"startMs":clip["startMs"],"endMs":clip["endMs"],"size":clip["size"]})).collect::<Vec<_>>()});
+        eprintln!("Whole recording result: {summary}");
+    }
+
+    #[tokio::test]
     #[ignore = "uses an explicitly supplied recording and the authenticated local Codex account"]
     async fn live_audio_fixture_excerpt() {
         let path = std::env::var_os("RHYTHM_AUDIO_FIXTURE").expect("RHYTHM_AUDIO_FIXTURE");
@@ -1085,6 +1756,7 @@ mod tests {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let request = ChatRequest {
             request_id: "live-demo-excerpt".into(), conversation_id: "live-demo-excerpt-session".into(), previous_turn_id:None, model: "gpt-6.3-astra".into(), effort: Some("medium".into()),
+            codex_path: None,
             context: json!({"score":{"title":"Demo excerpt","composer":"","bpm":96,"meter":"4/4","key":"C",
                 "tracks":[{"id":"right","name":"钢琴右手","instrument":"piano","clef":"treble","pianoPair":"piano","muted":false,"measures":vec![json!([]);8]},
                     {"id":"left","name":"钢琴左手","instrument":"piano","clef":"bass","pianoPair":"piano","muted":false,"measures":vec![json!([]);8]}]},
@@ -1095,7 +1767,7 @@ mod tests {
         };
         let response = timeout(
             Duration::from_secs(720),
-            chat(&request, None, &mut None, |progress| {
+            chat(&request, None, &mut None, None, |progress| {
                 if progress["phase"] == "tool" && progress["status"] != "running" {
                     eprintln!(
                         "Rhythm tool {} ({}): {}",

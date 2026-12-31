@@ -4,8 +4,9 @@ import { usePreferences } from '../preferences';
 import { eventAt, getTrack, insertPitchAt, replacePitchAt, restReplacementDuration, selectedSlot, durationLabel, moveEvent, noteLabel, noteVoice,
   PPQ, trackClef, type NoteEvent, type Score, type Selection, type StaffVoice, type Track } from './score';
 import { pitchAfterStaffMove, pitchAtStaffPosition, staffDistance, staffPositionOfPitch, tickAtX, xAtTick, type TimeAnchor } from './staffGeometry';
+import type { NoteAddress } from './noteEdits';
 
-interface SymbolLayout { x: number; ys: number[] }
+interface SymbolLayout { x: number; ys: number[]; heads: { x: number; y: number; pitch: number }[] }
 export interface StaffVoiceLayout {
   notes: Map<number, SymbolLayout>;
   rests: Map<number, number>;
@@ -69,9 +70,11 @@ interface Options {
   editable: boolean;
   entryDuration: number | null;
   draggedDuration: number | null;
+  pickingNotes: boolean;
   layouts: Map<string, StaffMeasureLayout>;
   onSelect: (selection: Selection, extend?: boolean) => void;
   onSelectRange: (anchor: Selection, end: Selection) => void;
+  onPickNotes: (notes: NoteAddress[], action: 'replace' | 'add' | 'toggle') => void;
   onMove: (source: Selection, destination: Selection, pitches: number[]) => void;
   onInsert: (destination: Selection, duration: number, pitch: number, replace?: boolean) => void;
 }
@@ -142,15 +145,18 @@ function locationLabel(selection: Selection, meter: Score['meter'], t: Translate
   return t('第 {n} 小节', { n: selection.bar + 1 }) + ' · ' + t('{n} 拍', { n: beat });
 }
 
-export function useStaffInteraction({ score, tracks, selection, editable, entryDuration, draggedDuration, layouts, onSelect, onSelectRange, onMove, onInsert }: Options) {
+export function useStaffInteraction({ score, tracks, selection, editable, entryDuration, draggedDuration, pickingNotes, layouts,
+  onSelect, onSelectRange, onPickNotes, onMove, onInsert }: Options) {
   const { t } = usePreferences();
   const root = useRef<HTMLDivElement>(null);
   const session = useRef<DragSession | null>(null);
   const hover = useRef<StaffPreview | null>(null);
   const entryPress = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const rangePress = useRef<{ pointerId: number; origin: Selection; x: number; y: number; extend: boolean; dragging: boolean } | null>(null);
+  const notePress = useRef<{ pointerId: number; x: number; y: number; add: boolean; origin: Selection | null } | null>(null);
   const ignoreClick = useRef(false);
   const [preview, setPreview] = useState<StaffPreview | null>(null);
+  const [noteBox, setNoteBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const visibleStaffIds = JSON.stringify(tracks.map(track => track.id));
   const entryVoice = noteVoice(selection);
 
@@ -175,6 +181,64 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
     if (press && root.current?.hasPointerCapture(press.pointerId)) root.current.releasePointerCapture(press.pointerId);
   }
 
+  function finishNoteBox() {
+    const press = notePress.current;
+    notePress.current = null;
+    setNoteBox(null);
+    if (press && root.current?.hasPointerCapture(press.pointerId)) root.current.releasePointerCapture(press.pointerId);
+  }
+
+  function noteAddresses(origin: Selection): NoteAddress[] {
+    const measure = layouts.get(measureLayoutKey(origin.trackId, origin.bar));
+    const voice = noteVoice(origin);
+    const heads = measure?.voices.get(voice)?.notes.get(origin.start)?.heads;
+    return heads?.map(head => ({ ...origin, voice, pitch: head.pitch })) ?? [];
+  }
+
+  function noteAtPoint(origin: Selection | null, clientX: number, clientY: number): NoteAddress | undefined {
+    const measure = origin && layouts.get(measureLayoutKey(origin.trackId, origin.bar));
+    if (!measure) return;
+    const point = svgPoint(measure.svg, clientX, clientY);
+    let closest: NoteAddress | undefined;
+    let distance = 1;
+    // The SVG hit boxes of two voices can overlap, so use the drawn noteheads across both voices.
+    for (const [voice, layout] of measure.voices) for (const [start, symbol] of layout.notes) {
+      for (const head of symbol.heads) {
+        const offset = Math.hypot((head.x - point.x) / 11, (head.y - point.y) / 7);
+        if (offset >= distance) continue;
+        closest = { trackId: measure.trackId, bar: measure.bar, start, voice, pitch: head.pitch };
+        distance = offset;
+      }
+    }
+    return closest;
+  }
+
+  function noteRectangle(x1: number, y1: number, x2: number, y2: number) {
+    return { left: Math.min(x1, x2), top: Math.min(y1, y2), width: Math.abs(x1 - x2), height: Math.abs(y1 - y2) };
+  }
+
+  function notesInBox(box: NonNullable<typeof noteBox>) {
+    const notes: NoteAddress[] = [];
+    const rectangles = new Map<SVGSVGElement, DOMRect>();
+    for (const measure of layouts.values()) {
+      const rect = rectangles.get(measure.svg) ?? measure.svg.getBoundingClientRect();
+      rectangles.set(measure.svg, rect);
+      if (!rect.width || !rect.height || rect.right < box.left || rect.left > box.left + box.width
+        || rect.bottom < box.top || rect.top > box.top + box.height) continue;
+      const from = svgPoint(measure.svg, box.left, box.top, rect);
+      const to = svgPoint(measure.svg, box.left + box.width, box.top + box.height, rect);
+      if (measure.right < from.x || measure.left > to.x) continue;
+      for (const [voice, layout] of measure.voices) for (const [start, symbol] of layout.notes) {
+        for (const head of symbol.heads) {
+          if (head.x >= from.x && head.x <= to.x && head.y >= from.y && head.y <= to.y) {
+            notes.push({ trackId: measure.trackId, bar: measure.bar, start, voice, pitch: head.pitch });
+          }
+        }
+      }
+    }
+    return notes;
+  }
+
   function selectionAt(clientX: number, clientY: number) {
     const target = measureUnderPointer(layouts, clientX, clientY, 0);
     if (!target) return null;
@@ -188,11 +252,12 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
     function cancel() {
       if (session.current) finish();
       if (rangePress.current) finishRange();
+      if (notePress.current) finishNoteBox();
       entryPress.current = null;
       clearHover();
     }
     function onEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === 'Escape' && (session.current || hover.current || rangePress.current)) {
+      if (event.key === 'Escape' && (session.current || hover.current || rangePress.current || notePress.current)) {
         event.preventDefault();
         cancel();
       }
@@ -265,11 +330,20 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
   }
 
   function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!event.isPrimary || event.button !== 0 || session.current || rangePress.current) return;
+    if (!event.isPrimary || event.button !== 0 || session.current || rangePress.current || notePress.current) return;
     ignoreClick.current = false;
     const origin = selectionFrom(event.target, entryVoice) ?? selectionAt(event.clientX, event.clientY);
     const hitSymbol = event.target instanceof Element ? event.target.closest<SVGElement>('.staff-symbol') : null;
     const noteGlyph = hitSymbol?.dataset.rest === 'false';
+    if (editable && (pickingNotes || (entryDuration === null && (event.metaKey || event.ctrlKey)))) {
+      notePress.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+        add: event.shiftKey || event.metaKey || event.ctrlKey, origin };
+      ignoreClick.current = true;
+      event.preventDefault();
+      event.currentTarget.focus({ preventScroll: true });
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
     if (editable && origin && (event.shiftKey || (entryDuration === null && !noteGlyph))) {
       rangePress.current = { pointerId: event.pointerId, origin, x: event.clientX, y: event.clientY,
         extend: event.shiftKey, dragging: false };
@@ -375,6 +449,12 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
   }
 
   function onPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const picked = notePress.current;
+    if (picked?.pointerId === event.pointerId) {
+      setNoteBox(Math.hypot(event.clientX - picked.x, event.clientY - picked.y) > 5
+        ? noteRectangle(picked.x, picked.y, event.clientX, event.clientY) : null);
+      return;
+    }
     const range = rangePress.current;
     if (range?.pointerId === event.pointerId) {
       if (Math.hypot(event.clientX - range.x, event.clientY - range.y) > 5) range.dragging = true;
@@ -396,6 +476,18 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
   }
 
   function onPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    const picked = notePress.current;
+    if (picked?.pointerId === event.pointerId) {
+      finishNoteBox();
+      if (Math.hypot(event.clientX - picked.x, event.clientY - picked.y) > 5) {
+        onPickNotes(notesInBox(noteRectangle(picked.x, picked.y, event.clientX, event.clientY)), picked.add ? 'add' : 'replace');
+      } else {
+        const note = noteAtPoint(picked.origin, event.clientX, event.clientY);
+        if (note) onPickNotes([note], 'toggle');
+        else if (!picked.add) onPickNotes([], 'replace');
+      }
+      return;
+    }
     const range = rangePress.current;
     if (range?.pointerId === event.pointerId) {
       finishRange();
@@ -421,6 +513,7 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
   }
 
   function onPointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    if (notePress.current?.pointerId === event.pointerId) finishNoteBox();
     if (session.current?.pointerId === event.pointerId) finish();
     if (rangePress.current?.pointerId === event.pointerId) finishRange();
     if (entryPress.current?.pointerId === event.pointerId) {
@@ -446,6 +539,7 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
       return;
     }
     const next = selectionFrom(event.target, entryVoice);
+    if (next && pickingNotes) { onPickNotes(noteAddresses(next), 'toggle'); return; }
     if (next) onSelect(next, event.shiftKey);
   }
 
@@ -454,12 +548,13 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
     const next = selectionFrom(event.target, entryVoice);
     if (next) {
       event.preventDefault();
-      onSelect(next, event.shiftKey);
+      if (pickingNotes) onPickNotes(noteAddresses(next), 'toggle');
+      else onSelect(next, event.shiftKey);
     }
   }
 
   function onFocus(event: FocusEvent<HTMLDivElement>) {
-    if (!editable || entryDuration !== null || !event.target.matches('.staff-symbol:focus-visible')) return;
+    if (!editable || pickingNotes || entryDuration !== null || !event.target.matches('.staff-symbol:focus-visible')) return;
     const next = selectionFrom(event.target, entryVoice);
     if (next) onSelect(next);
   }
@@ -484,7 +579,7 @@ export function useStaffInteraction({ score, tracks, selection, editable, entryD
   }
 
   return {
-    root, preview, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onPointerLeave,
+    root, preview, noteBox, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onPointerLeave,
     onLostPointerCapture: onPointerCancel, onClick, onKeyDown, onFocus, onDragOver, onDrop, onDragLeave,
   };
 }

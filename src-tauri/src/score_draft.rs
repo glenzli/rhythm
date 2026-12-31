@@ -351,9 +351,13 @@ impl Score {
 
 // Holds the exact editable score inside one request. It is never the saved
 // project's score; only the final diff can be offered to the user.
+mod note_edits;
+pub(crate) use note_edits::{note_edits_schema, EditNotes, NoteScope};
+
 pub struct Draft {
     original: Score,
     current: Score,
+    note_draft: Option<note_edits::NoteDraft>,
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +381,7 @@ impl Draft {
         Ok(Self {
             current: original.clone(),
             original,
+            note_draft: None,
         })
     }
 
@@ -388,6 +393,12 @@ impl Draft {
     }
 
     pub fn edit(&mut self, value: Value, reset: bool) -> Result<Value, String> {
+        if self.note_draft.is_some() {
+            return Err(
+                "This turn is scoped to selected notes. Use rhythm_edit_notes with their note IDs."
+                    .into(),
+            );
+        }
         let proposal: Proposal = serde_json::from_value(value)
             .map_err(|error| format!("Invalid score edit: {error}"))?;
         let mut candidate = if reset {
@@ -508,10 +519,14 @@ impl Draft {
 
     pub fn summary(&self) -> Value {
         let diff = self.diff();
-        json!({"title":self.current.title,"bpm":self.current.bpm,"meter":self.current.meter,"key":self.current.key,"masterVolume":self.current.master_volume.unwrap_or(100.0),
+        let mut summary = json!({"title":self.current.title,"bpm":self.current.bpm,"meter":self.current.meter,"key":self.current.key,"masterVolume":self.current.master_volume.unwrap_or(100.0),
             "barCount":self.current.bars(),"appendBars":diff.append_bars,"changedMeasures":diff.measures.len(),
             "tempoChanges":self.current.tempo_changes,
-            "durationSeconds":seconds_at(self.current.bpm, &self.current.tempo_changes, self.current.bars() as u32 * self.current.bar_ticks().unwrap_or(PPQ))})
+            "durationSeconds":seconds_at(self.current.bpm, &self.current.tempo_changes, self.current.bars() as u32 * self.current.bar_ticks().unwrap_or(PPQ))});
+        if let Some(edits) = self.note_edits() {
+            summary["noteEdits"] = edits;
+        }
+        summary
     }
 
     fn diff(&self) -> Proposal {

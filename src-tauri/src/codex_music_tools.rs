@@ -4,7 +4,7 @@ use crate::{
     audio_pcm::{wav_url, Audio, SAMPLE_RATE},
     audio_render::{compare, SampleBank},
     codex_audio::PreparedFile,
-    score_draft::{proposal_schema, Draft},
+    score_draft::{note_edits_schema, proposal_schema, Draft, EditNotes, NoteScope},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -17,12 +17,13 @@ const OVERVIEW: &str = "rhythm_audio_overview";
 const SEGMENT: &str = "rhythm_analyze_segment";
 const READ_DRAFT: &str = "rhythm_read_draft";
 const EDIT_DRAFT: &str = "rhythm_edit_draft";
+const EDIT_NOTES: &str = "rhythm_edit_notes";
 const COMPARE_DRAFT: &str = "rhythm_compare_draft";
 
 pub fn known_tool(name: &str) -> bool {
     matches!(
         name,
-        OVERVIEW | SEGMENT | READ_DRAFT | EDIT_DRAFT | COMPARE_DRAFT
+        OVERVIEW | SEGMENT | READ_DRAFT | EDIT_DRAFT | EDIT_NOTES | COMPARE_DRAFT
     )
 }
 
@@ -32,6 +33,7 @@ pub fn tool_label(name: &str) -> &'static str {
         SEGMENT => "分段听辨与频谱分析",
         READ_DRAFT => "检查乐谱草稿",
         EDIT_DRAFT => "修改乐谱草稿",
+        EDIT_NOTES => "微调圈选音符",
         COMPARE_DRAFT => "合成并对照原音频",
         _ => "声学工具",
     }
@@ -55,6 +57,8 @@ pub fn tool_specs() -> Vec<Value> {
             json!({"startBar":{"type":"integer"},"barCount":{"type":"integer"}}), &["startBar","barCount"]),
         tool(EDIT_DRAFT, "Validate and apply a partial score proposal to the private draft, accumulating edits across calls. appendBars is incremental relative to the current draft. Measure replacements use absolute zero-based bars. Invalid edits are rejected atomically with an explanation so you can correct them. To start over from the user's current score, set reset to true. A staged edit is not yet applied to the user's project.",
             json!({"proposal":proposal_schema(),"reset":{"type":"boolean","description":"Start over from the original score before applying this edit; default false"}}), &["proposal"]),
+        tool(EDIT_NOTES, "Stage precise corrections when scoreContext.target.scope is notes. Only the listed original noteheads can be moved or retuned within their own measure and voice. The editor enforces pitch and rhythm locks and protects all other notes, velocities and ties. Edits accumulate by noteId. Use reset to replace the accumulated edits. Check the chosen reference recording before editing when referenceMaterialId is set.",
+            json!({"edits":note_edits_schema(),"reset":{"type":"boolean"}}), &["edits"]),
         tool(COMPARE_DRAFT, "Compare the selected bars of the current private draft against the corresponding original recording interval (up to 24 seconds), reusing source evidence where available. Returns onset and pitch diagnostics, active chroma similarity, and (by default) actual source and synthesized draft clips using Rhythm's samples. Absolute sourceStartSeconds is the recording time at the beginning of startBar; consult the project's sourceReferences when aligning. Compare only relevant passages. Mixed-instrument differences are not ground-truth error.",
             json!({"audioIndex":{"type":"integer"},"startBar":{"type":"integer","description":"Zero-based draft bar index"},"barCount":{"type":"integer"},
                 "sourceStartSeconds":{"type":"number","description":"Absolute recording time aligned to the beginning of startBar"},
@@ -217,6 +221,7 @@ pub struct Workspace {
     supports_image: bool,
     source_references: Vec<Value>,
     edit_scope: Option<MeasureScope>,
+    note_reference_checked: bool,
 }
 
 #[derive(Deserialize)]
@@ -384,6 +389,7 @@ impl Workspace {
             supports_image,
             source_references: Vec::new(),
             edit_scope: None,
+            note_reference_checked: false,
         })
     }
 
@@ -395,11 +401,29 @@ impl Workspace {
             .collect()
     }
 
+    pub fn add_recording(&mut self, file: PreparedFile, cache_root: Option<&Path>) -> Value {
+        let material = Material::new(file, cache_root);
+        let metadata = material.metadata(self.materials.len() + 1);
+        self.materials.push(material);
+        metadata
+    }
+
     pub fn source_references(&self) -> &[Value] {
         &self.source_references
     }
 
     pub fn restrict_to(&mut self, target: &Value) -> Result<(), String> {
+        if target["scope"] == "notes" {
+            let scope: NoteScope = args(target["noteScope"].clone())?;
+            if scope
+                .reference_material_id
+                .as_ref()
+                .is_some_and(|id| !self.materials.iter().any(|item| &item.file.id == id))
+            {
+                return Err("The selected note reference is unavailable in the project".into());
+            }
+            return self.draft.restrict_notes(scope);
+        }
         if !matches!(target["scope"].as_str(), Some("range" | "revision")) {
             return Ok(());
         }
@@ -490,7 +514,9 @@ impl Workspace {
                 let include_audio = self.supports_audio && input.include_audio.unwrap_or(true);
                 let include_pitchgram =
                     self.supports_image && input.include_pitchgram.unwrap_or(true);
+                let reference = self.draft.reference_for_note_edit().map(str::to_owned);
                 let material = self.material(input.audio_index)?;
+                let is_reference = reference.as_ref() == Some(&material.file.id);
                 let range = material.range(input.start_seconds, input.end_seconds)?;
                 let (analysis, cache_status) = material.segment(&range)?;
                 let mut value = analysis.evidence();
@@ -516,6 +542,7 @@ impl Workspace {
                     result.audio(&format!("Actual recording {}: {:.3}–{:.3} seconds (absolute recording position).",input.audio_index,analysis.start,analysis.end),
                         material.clip(range)?);
                 }
+                self.note_reference_checked |= is_reference;
                 Ok(result)
             }
             READ_DRAFT => {
@@ -541,6 +568,14 @@ impl Workspace {
                     value["changedMeasures"], value["bpm"]
                 );
                 Ok(ToolResult::text(value, summary))
+            }
+            EDIT_NOTES => {
+                if self.draft.reference_for_note_edit().is_some() && !self.note_reference_checked {
+                    return Err("Analyze the chosen reference recording with rhythm_analyze_segment before editing these notes.".into());
+                }
+                let value = self.draft.edit_notes(args::<EditNotes>(input)?)?;
+                let count = value["noteEdits"].as_array().map_or(0, Vec::len);
+                Ok(ToolResult::text(value, format!("累计 {count} 处音符改动")))
             }
             COMPARE_DRAFT => {
                 let input: CompareArgs = args(input)?;
@@ -603,6 +638,8 @@ impl Workspace {
                 }
                 // These are observed comparison intervals, not claims that the
                 // corresponding draft or alignment has been accepted by the user.
+                self.note_reference_checked |=
+                    self.draft.reference_for_note_edit() == reference["materialId"].as_str();
                 if !self.source_references.contains(&reference) {
                     self.source_references.push(reference);
                 }
@@ -614,6 +651,10 @@ impl Workspace {
 
     pub fn final_proposal(&self) -> Value {
         self.draft.final_proposal()
+    }
+
+    pub fn note_edits(&self) -> Option<Value> {
+        self.draft.note_edits()
     }
 
     pub fn direct_proposal(&mut self, proposal: Value) -> Result<Value, String> {
@@ -674,6 +715,92 @@ mod tests {
             .collect();
         json!({"proposal":{"title":null,"bpm":null,"meter":null,"key":null,"appendBars":append_bars,
             "measures":[{"trackId":"right","bar":bar,"events":events}]}})
+    }
+
+    #[test]
+    fn note_correction_requires_its_reference_and_only_changes_authorized_noteheads() {
+        let directory = tempfile::tempdir().unwrap();
+        let recording = wav_bytes(&tone_sequence(&[65, 72], 120.0));
+        let attachments = ["speech", "reference"].map(|id| crate::codex_audio::AudioAttachment {
+            id: id.into(),
+            name: format!("{id}.wav"),
+            mime: "audio/wav".into(),
+            size: recording.len(),
+            data_url: format!("data:audio/wav;base64,{}", STANDARD.encode(&recording)),
+            selected: true,
+        });
+        let prepared = crate::codex_audio::prepare_audio(&attachments).unwrap();
+        let mut initial = score();
+        initial["tracks"][0]["measures"][0] = json!([
+            {"start":0,"duration":480,"pitches":[60,64,67],"velocities":[62,71,80]},
+            {"start":0,"duration":1920,"pitches":[48],"voice":2},
+            {"start":480,"duration":480,"pitches":[72]}
+        ]);
+        let mut workspace = Workspace::new(
+            prepared.files,
+            &initial,
+            None,
+            Some(directory.path()),
+            false,
+            false,
+        )
+        .unwrap();
+        workspace
+            .restrict_to(&json!({"scope":"notes","noteScope":{
+                "notes":[{"trackId":"right","bar":0,"start":0,"voice":1,"pitch":64}],
+                "lockPitch":false,"lockRhythm":true,"referenceMaterialId":"reference"
+            }}))
+            .unwrap();
+        let correction = json!({"edits":[{"noteId":1,"pitch":65,"start":0,"duration":480}]});
+        assert!(!workspace.execute(EDIT_NOTES, correction.clone()).success);
+        assert!(
+            workspace
+                .execute(
+                    SEGMENT,
+                    json!({"audioIndex":1,"startSeconds":0.0,"endSeconds":1.0})
+                )
+                .success
+        );
+        assert!(!workspace.execute(EDIT_NOTES, correction.clone()).success);
+        assert!(
+            workspace
+                .execute(
+                    SEGMENT,
+                    json!({"audioIndex":2,"startSeconds":0.0,"endSeconds":1.0})
+                )
+                .success
+        );
+        assert!(!workspace.execute(EDIT_DRAFT, edit(&[99], 0, 0)).success);
+        assert!(workspace
+            .direct_proposal(edit(&[99], 0, 0)["proposal"].clone())
+            .is_err());
+        assert!(
+            !workspace
+                .execute(
+                    EDIT_NOTES,
+                    json!({"edits":[{"noteId":2,"pitch":65,"start":0,"duration":480}]})
+                )
+                .success
+        );
+        assert!(
+            !workspace
+                .execute(
+                    EDIT_NOTES,
+                    json!({"edits":[{"noteId":1,"pitch":65,"start":120,"duration":480}]})
+                )
+                .success
+        );
+        assert_eq!(workspace.note_edits().unwrap(), json!([]));
+        let changed = text_result(&workspace.execute(EDIT_NOTES, correction.clone()));
+        assert_eq!(changed["noteEdits"], correction["edits"]);
+        let read = text_result(&workspace.execute(READ_DRAFT, json!({"startBar":0,"barCount":1})));
+        let mut expected = initial["tracks"][0]["measures"][0].clone();
+        expected[0]["pitches"] = json!([60, 65, 67]);
+        assert_eq!(read["tracks"][0]["measures"][0], expected);
+        assert_eq!(
+            read["tracks"][1]["measures"],
+            initial["tracks"][1]["measures"]
+        );
     }
 
     #[test]

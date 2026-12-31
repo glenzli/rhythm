@@ -3,6 +3,10 @@ import { barCount, barTicks, type Instrument, type Score, type ScoreProposal } f
 export interface BarSpan { startBar: number; endBar: number }
 export interface PlaybackWindow { start: number; end: number }
 
+export function playbackStart({ start, end }: PlaybackWindow, position: number) {
+  return position >= start && position < end ? position : start;
+}
+
 export function proposalBarSpan(score: Score, proposal: ScoreProposal): BarSpan | undefined {
   if ((proposal.bpm != null && proposal.bpm !== score.bpm)
     || proposal.tempoChanges != null
